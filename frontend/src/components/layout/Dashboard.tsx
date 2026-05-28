@@ -10,6 +10,7 @@ import ActivityFeed from '../activity/ActivityFeed';
 import SessionPage from '../session/SessionPage';
 import SettingsPage from '../settings/SettingsPage';
 import WarRoomTimeline from '../warroom/WarRoomTimeline';
+import ReceiptTrail from '../receipts/ReceiptTrail';
 
 export default function Dashboard() {
   const [activeTab, setActiveTab] = useState<TabId>('chat');
@@ -38,6 +39,7 @@ export default function Dashboard() {
             {activeTab === 'activity' && <ActivityFeed />}
             {activeTab === 'session' && <SessionPage />}
             {activeTab === 'connect' && <SettingsPage />}
+            {activeTab === 'receipts' && <ReceiptTrail />}
           </div>
 
           {activeTab === 'chat' && (

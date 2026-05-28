@@ -126,3 +126,14 @@ export async function getAgentStates(): Promise<any[]> {
     return [];
   }
 }
+
+// ── 0G Receipt Trail (every model call: agent, provider, model, latency) ──
+
+export async function getReceipts(): Promise<any[]> {
+  try {
+    const d = await api<any>('/api/receipts');
+    return d?.data || [];
+  } catch {
+    return [];
+  }
+}

@@ -14,6 +14,7 @@ import {
   sendMessage,
   getAutonomousMessages,
   getAgentStates,
+  getReceipts,
 } from './client';
 import { getUserEntityId, getAgentColor, type AgentInfo, type ChatMessage, type AgentState } from '../types';
 import { registerSessionLifecycle, getSessionState } from '../components/session/sessionStore';
@@ -619,6 +620,26 @@ export function useAgentStates() {
   return useQuery<AgentState[]>({
     queryKey: ['agentStates'],
     queryFn: getAgentStates,
+    refetchInterval: 3_000,
+  });
+}
+
+// ── 0G Receipt Trail ──
+
+export interface Receipt {
+  agent: string;
+  provider: string;
+  model: string;
+  status: string;
+  latencyMs: number;
+  kind: string;
+  timestamp: number;
+}
+
+export function useReceipts() {
+  return useQuery<Receipt[]>({
+    queryKey: ['receipts'],
+    queryFn: getReceipts as () => Promise<Receipt[]>,
     refetchInterval: 3_000,
   });
 }
