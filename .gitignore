@@ -1,0 +1,22 @@
+# secrets
+.env
+*.env
+!.env.example
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# node
+node_modules/
+dist/
+frontend/dist/
+
+# local ledgers (per Joshua's workflow)
+DONE.md
+TASKS.md
+
+# os
+.DS_Store
+Thumbs.db
