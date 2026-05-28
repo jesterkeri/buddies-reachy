@@ -141,7 +141,9 @@ async def send_message(sid: str, req: Request):
     rid = f"resp-{uuid.uuid4().hex[:10]}"
     session["messages"].append({"id": rid, "from": "Buddy", "content": reply,
                                 "timestamp": _now()})
-    return {"agentResponse": {"text": reply, "responseId": rid}}
+    # routedTo lets the voice adapter play the specialist's signature pose
+    # (relay-quote) before Buddy speaks. Harmless extra field for the web UI.
+    return {"agentResponse": {"text": reply, "responseId": rid, "routedTo": target}}
 
 
 @core_app.get("/api/messaging/sessions/{sid}/messages")

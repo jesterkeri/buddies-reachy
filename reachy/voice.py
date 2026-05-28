@@ -24,6 +24,8 @@ import time
 import urllib.request
 import uuid
 
+from reachy_adapter import ReachyBody
+
 CORE = "http://localhost:3000"
 CONFIG = "http://localhost:3001"
 
@@ -97,10 +99,11 @@ def ensure_session() -> str:
     return res.get("sessionId") or res.get("data", {}).get("sessionId")
 
 
-def ask_buddy(session_id: str, text: str) -> str:
+def ask_buddy(session_id: str, text: str) -> tuple[str, str]:
     res = _post(f"{CORE}/api/messaging/sessions/{session_id}/messages",
                 {"content": text, "transport": "http"})
-    return (res.get("agentResponse") or {}).get("text", "")
+    ar = res.get("agentResponse") or {}
+    return ar.get("text", ""), ar.get("routedTo", "Buddy")
 
 
 # ── Input (STT hook for 3D; typed for now) ──
@@ -111,7 +114,7 @@ def listen() -> str:
 
 # ── Loops ──
 
-def conversation_loop(engine: str) -> None:
+def conversation_loop(engine: str, body: ReachyBody) -> None:
     session = ensure_session()
     print(f"[voice] session {session} — type to talk to Buddy, Ctrl-C to quit")
     while True:
@@ -122,12 +125,17 @@ def conversation_loop(engine: str) -> None:
             return
         if not text:
             continue
-        reply = ask_buddy(session, text)
+        body.thinking_idle()                       # bob while the model thinks
+        reply, routed_to = ask_buddy(session, text)
+        if routed_to and routed_to != "Buddy":
+            body.relay_quote(routed_to)            # 'channel' the specialist, then Buddy
+        else:
+            body.play_pose("Buddy")
         print(f"Buddy> {reply}")
         speak(reply, engine=engine)
 
 
-def feed_poller(engine: str) -> None:
+def feed_poller(engine: str, body: ReachyBody) -> None:
     """Speak Buddy's proactive messages (break nudges, CRITICAL announcements)."""
     spoken: set[str] = set()
     print("[voice] listening to the team feed for Buddy's proactive messages")
@@ -144,6 +152,7 @@ def feed_poller(engine: str) -> None:
             spoken.add(mid)
             if msg.get("from") == "Buddy" and msg.get("to") == "User":
                 print(f"Buddy (proactive)> {msg.get('content')}")
+                body.play_pose("Buddy")
                 speak(msg.get("content", ""), engine=engine)
         time.sleep(3)
 
@@ -175,7 +184,10 @@ if __name__ == "__main__":
 
     if args.selftest:
         sys.exit(selftest(args.engine))
-    if args.listen_feed:
-        feed_poller(args.engine)
-    else:
-        conversation_loop(args.engine)
+
+    # ReachyBody no-ops if the SDK/sim isn't present, so this is safe either way.
+    with ReachyBody() as body:
+        if args.listen_feed:
+            feed_poller(args.engine, body)
+        else:
+            conversation_loop(args.engine, body)
