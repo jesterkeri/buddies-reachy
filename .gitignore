@@ -17,6 +17,9 @@ frontend/dist/
 DONE.md
 TASKS.md
 
+# tts artifacts
+*.wav
+
 # os
 .DS_Store
 Thumbs.db
