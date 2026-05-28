@@ -20,13 +20,15 @@ import uvicorn
 
 from config import CORE_PORT, CONFIG_PORT, load_model_config
 from agents import AGENTS
-from agents.prompts import SYSTEM_PROMPTS, AGENT_NAMES
+from agents.prompts import SYSTEM_PROMPTS, AGENT_NAMES, RELAY_TEMPLATE
 from chat import timed_chat, ChatError
 import triage
+import triggers
+import channel
+import autonomous
 
 # ── In-memory state (resets on restart; demo-scoped) ──
 SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, messages: []}
-AUTONOMOUS: list[dict] = []             # agent-to-agent / agent-to-user feed
 RECEIPTS: list[dict] = []               # 0G call receipt trail (Codex-C)
 AGENT_STATE: dict[str, dict] = {        # /api/buddies/states
     name: {"agentName": name, "status": "idle", "lastUpdated": int(time.time() * 1000)}
@@ -96,16 +98,38 @@ async def send_message(sid: str, req: Request):
         # tolerate stale session (frontend retries by recreating)
         return {"error": "session not found"}, 404
 
+    # Triage ladder picks the specialist; Buddy is always the voice the user hears.
     target = triage.route(content)
-    _set_state(target, "working")
     try:
         cfg = _model(target)
-        text, latency = await timed_chat(cfg, content, system=SYSTEM_PROMPTS[target])
+        _set_state(target, "working")
+        specialist_text, latency = await timed_chat(
+            cfg, content, system=SYSTEM_PROMPTS[target])
         _record_receipt(target, cfg.model, "ok", latency, "chat")
-        if target != "Buddy":
-            # surface the specialist's raw work in the war-room feed
-            AUTONOMOUS.append({"id": f"auto-{uuid.uuid4().hex[:10]}", "from": target,
-                               "to": "User", "content": text, "timestamp": _now()})
+        _set_state(target, "idle")
+
+        if target == "Buddy":
+            reply = specialist_text
+            channel.publish("Buddy", "User", reply)
+        else:
+            # specialist's raw work shows in the war-room feed
+            spec_msg = channel.publish(target, "User", specialist_text)
+            await triggers.evaluate(spec_msg, _model)  # e.g. Hawk CRITICAL -> Chief
+            buddy_cfg = _model("Buddy")
+            same_model = (buddy_cfg.base_url == cfg.base_url
+                          and buddy_cfg.model == cfg.model)
+            if same_model:
+                # GLM-only branch: skip the extra paraphrase call to save latency;
+                # Buddy voices the specialist's answer directly.
+                reply = specialist_text
+            else:
+                _set_state("Buddy", "working")
+                reply, r_latency = await timed_chat(
+                    buddy_cfg,
+                    RELAY_TEMPLATE.format(agent=target, content=specialist_text),
+                    system=SYSTEM_PROMPTS["Buddy"], max_tokens=600)
+                _record_receipt("Buddy", buddy_cfg.model, "ok", r_latency, "relay")
+                _set_state("Buddy", "idle")
     except (ChatError, RuntimeError) as e:
         # RuntimeError = missing 0G config (creds not yet funded/set in .env)
         _set_state(target, "idle")
@@ -114,11 +138,10 @@ async def send_message(sid: str, req: Request):
         return {"agentResponse": {"text": f"({target} is unavailable: {e})",
                                   "responseId": f"err-{uuid.uuid4().hex[:8]}"}}
 
-    _set_state(target, "idle")
     rid = f"resp-{uuid.uuid4().hex[:10]}"
-    session["messages"].append({"id": rid, "from": target, "content": text,
+    session["messages"].append({"id": rid, "from": "Buddy", "content": reply,
                                 "timestamp": _now()})
-    return {"agentResponse": {"text": text, "responseId": rid}}
+    return {"agentResponse": {"text": reply, "responseId": rid}}
 
 
 @core_app.get("/api/messaging/sessions/{sid}/messages")
@@ -145,7 +168,7 @@ config_app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*
 
 @config_app.get("/autonomous-messages")
 async def autonomous_messages():
-    return AUTONOMOUS[-100:]
+    return channel.recent(100)
 
 
 @config_app.get("/tasks")
@@ -200,6 +223,16 @@ async def onboarding(req: Request):
 
 
 # ════════════════════════════════ RUN ════════════════════════════════════
+_STOP = asyncio.Event()
+
+
+@core_app.on_event("startup")
+async def _start_autonomous():
+    tasks = await autonomous.start(_STOP, _model)
+    if tasks:
+        print(f"[buddies] autonomous loops running ({len(tasks)} tasks)")
+
+
 async def run():
     core = uvicorn.Server(uvicorn.Config(core_app, host="0.0.0.0", port=CORE_PORT,
                                          log_level="info"))

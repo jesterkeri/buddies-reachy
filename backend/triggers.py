@@ -1,0 +1,37 @@
+"""Cross-agent triggers — ports buddies/staging src/shared/triggers.ts.
+
+A trigger watches messages on the TeamChannel and fires a follow-up agent action.
+The flagship demo trigger: Hawk posts a CRITICAL finding -> Chief reprioritizes
+-> the follow-up is marked to='User' so Buddy voices it.
+
+`evaluate` is async and takes a model resolver + the chat primitive so it can
+make the follow-up LLM call without importing api.py (avoids a cycle).
+"""
+
+import re
+
+import channel
+from agents.prompts import SYSTEM_PROMPTS
+from chat import async_chat_once, ChatError
+
+_CRITICAL_RE = re.compile(r"\bCRITICAL\b", re.IGNORECASE)
+
+
+async def evaluate(msg: dict, resolve_model) -> None:
+    """Inspect a freshly-published message and fire any matching follow-ups.
+
+    `resolve_model(name)` returns that agent's ModelConfig. Failures are swallowed
+    (a trigger must never break the originating turn)."""
+    # Hawk CRITICAL -> Chief reprioritizes, surfaced to the user via Buddy.
+    if msg.get("from") == "Hawk" and _CRITICAL_RE.search(msg.get("content", "")):
+        try:
+            cfg = resolve_model("Chief")
+            prompt = (
+                f"Hawk just flagged a CRITICAL issue:\n\n{msg['content']}\n\n"
+                "Reprioritize the team in 2 sentences: bump this to P0 and say who you're "
+                "putting on it."
+            )
+            text = await async_chat_once(cfg, prompt, system=SYSTEM_PROMPTS["Chief"])
+            channel.publish("Chief", "User", text)
+        except (ChatError, RuntimeError):
+            pass  # trigger is best-effort; never break the turn
