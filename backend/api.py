@@ -15,6 +15,7 @@ import time
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 import uvicorn
 
@@ -95,8 +96,10 @@ async def send_message(sid: str, req: Request):
     content = (body.get("content") or "").strip()
     session = SESSIONS.get(sid)
     if session is None:
-        # tolerate stale session (frontend retries by recreating)
-        return {"error": "session not found"}, 404
+        # 404 with an "error" body so the frontend's isStaleSessionError() fires
+        # and it recreates the session + retries (hooks.ts). A (dict, int) tuple
+        # would NOT set the status in FastAPI — must use JSONResponse.
+        return JSONResponse(status_code=404, content={"error": "session not found"})
 
     # Triage ladder picks the specialist; Buddy is always the voice the user hears.
     target = triage.route(content)
