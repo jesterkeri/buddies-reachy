@@ -3,3 +3,4 @@ uvicorn>=0.32
 openai>=1.55
 python-dotenv>=1.0
 pyttsx3>=2.90
+cryptography>=42

@@ -30,6 +30,7 @@ import channel
 import autonomous
 import receipts
 import director
+import pending_log
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -113,6 +114,9 @@ async def send_message(sid: str, req: Request):
         # would NOT set the status in FastAPI — must use JSONResponse.
         return JSONResponse(status_code=404, content={"error": "session not found"})
 
+    # P1.3 write-ahead: record the user's turn before any LLM work.
+    pending_log.append_current("chat_user", {"content": content, "session_id": sid})
+
     # Triage: explicit @mention/name -> that agent answers AS itself; inferred or
     # untagged -> Buddy receptionist relays. The frontend's findTargetAgent uses
     # the same rule, so the displayed author matches who actually answers.
@@ -191,6 +195,11 @@ async def send_message(sid: str, req: Request):
     rid = f"resp-{uuid.uuid4().hex[:10]}"
     session["messages"].append({"id": rid, "from": "Buddy", "content": reply,
                                 "timestamp": _now()})
+    # P1.3 write-ahead: record the chat reply (as seen by the user, attributed
+    # to Buddy in the receptionist case; routedTo carries the true author).
+    pending_log.append_current("chat_reply", {
+        "id": rid, "from": "Buddy", "routed_to": target, "content": reply,
+    })
     # routedTo lets the voice adapter play the specialist's signature pose
     # (relay-quote) before Buddy speaks. Harmless extra field for the web UI.
     return {"agentResponse": {"text": reply, "responseId": rid, "routedTo": target}}
@@ -330,6 +339,9 @@ async def session_event(req: Request):
                 "channel_msgs": [],
                 "chat_msgs": [],
             }
+            # P1.3: route hot-path events to this session's pending log.
+            pending_log.set_current(session_id)
+            pending_log.append_current("lifecycle", {"event": "start", "user_id": user_id, "started_at": started_at})
             print(f"[session] start sid={session_id[:12]}... uid={user_id[:8]}... started_at={started_at}")
         for frm, to, text in _STANDUP_REPORTS:
             channel.publish(frm, to, text)
@@ -337,9 +349,12 @@ async def session_event(req: Request):
     elif event == "end":
         if session_id and session_id in ACTIVE_SESSIONS:
             ACTIVE_SESSIONS[session_id]["ended_at"] = ended_at
+            pending_log.append_current("lifecycle", {"event": "end", "ended_at": ended_at})
             print(f"[session] end sid={session_id[:12]}... ended_at={ended_at}")
-            # P1.6 will enqueue the memory-write job here.
-            # For now we leave the entry in ACTIVE_SESSIONS for inspection.
+            # P1.6 will read pending_log.read(session_id) here, summarize, and
+            # call pending_log.delete(session_id) on success. For now leave both
+            # ACTIVE_SESSIONS entry and pending log intact for inspection.
+            pending_log.set_current(None)
 
     return {"ok": True}
 

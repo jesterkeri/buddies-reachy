@@ -9,6 +9,11 @@ no persistence, bounded to the last N messages.
 import time
 import uuid
 
+try:  # P1.3 write-ahead persistence; degrade silently if not yet wired
+    import pending_log
+except Exception:  # pragma: no cover
+    pending_log = None  # type: ignore
+
 _FEED: list[dict] = []
 _MAX = 200
 
@@ -27,6 +32,13 @@ def publish(frm: str, to: str, content: str, response: str | None = None) -> dic
         msg["response"] = response
     _FEED.append(msg)
     del _FEED[:-_MAX]
+    # P1.3 write-ahead: mirror to the encrypted pending log for the active
+    # session (no-op if none). Sync write of a small line; negligible cost.
+    if pending_log is not None:
+        try:
+            pending_log.append_current("channel", msg)
+        except Exception:
+            pass
     return msg
 
 

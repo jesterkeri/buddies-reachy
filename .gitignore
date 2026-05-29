@@ -26,3 +26,6 @@ Thumbs.db
 
 # sidecar local-fs test artifacts
 sidecar/.test-storage/
+
+# persistence test/runtime homes
+.buddies-test/
