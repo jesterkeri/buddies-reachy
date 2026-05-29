@@ -544,14 +544,10 @@ const AGENT_DOMAINS: Record<string, string[]> = {
 };
 
 function findTargetAgent(content: string, agents: AgentInfo[]): AgentInfo {
-  // [buddies-reachy demo patch 3] Receptionist routing: every user message goes
-  // to Buddy's session. Buddy is the voice/face; the backend triage ladder reads
-  // any @<Agent> hint in `content` and routes to the specialist, then Buddy
-  // relays. The original @mention/domain logic below is retained but unreachable.
-  const buddy = agents.find((a) => a.name === 'Buddy');
-  if (buddy) return buddy;
-
-  // Check @mention first (supports multi-word names like "Bounty Hunter")
+  // [buddies-reachy demo patch 3] Explicit @mention or agent-name -> that agent
+  // answers AS itself (the bubble shows that agent). Anything untagged -> Buddy,
+  // the receptionist, who relays the specialist's answer. This mirrors the
+  // backend triage so the displayed author matches who actually answers.
   const mention = content.match(/@([\w][\w\s]*[\w])(?=\s|$|[.,!?])/);
   if (mention) {
     const name = mention[1].trim().toLowerCase();
@@ -559,27 +555,14 @@ function findTargetAgent(content: string, agents: AgentInfo[]): AgentInfo {
     if (found) return found;
   }
 
-  // Check if agent name appears in text (without @)
+  // Bare agent name in text counts as explicit too.
   const lower = content.toLowerCase();
   for (const agent of agents) {
     if (lower.includes(agent.name.toLowerCase())) return agent;
   }
 
-  // Match content against agent domains
-  let bestAgent: AgentInfo | null = null;
-  let bestScore = 0;
-  for (const agent of agents) {
-    const keywords = AGENT_DOMAINS[agent.name] || [];
-    const score = keywords.filter((kw) => lower.includes(kw.toLowerCase())).length;
-    if (score > bestScore) {
-      bestScore = score;
-      bestAgent = agent;
-    }
-  }
-  if (bestAgent && bestScore > 0) return bestAgent;
-
-  // Default to Chief only if connected, otherwise first connected agent
-  return agents.find((a) => a.name === 'Chief') || agents[0];
+  // Untagged: Buddy is the receptionist for everything else.
+  return agents.find((a) => a.name === 'Buddy') || agents[0];
 }
 
 // ── Autonomous Messages Poller (Dashboard-level, single owner) ──

@@ -96,10 +96,10 @@ async def send_message(sid: str, req: Request):
         # would NOT set the status in FastAPI — must use JSONResponse.
         return JSONResponse(status_code=404, content={"error": "session not found"})
 
-    # Triage ladder picks the specialist; Buddy is always the voice the user hears.
-    target = triage.route(content)
-    # Track which call is in flight so an error receipt is attributed to the
-    # right agent/kind (specialist chat vs Buddy relay) — Codex MINOR.
+    # Triage: explicit @mention/name -> that agent answers AS itself; inferred or
+    # untagged -> Buddy receptionist relays. The frontend's findTargetAgent uses
+    # the same rule, so the displayed author matches who actually answers.
+    target, explicit = triage.route(content)
     call_agent, call_kind = target, "chat"
     try:
         cfg = _model(target)
@@ -109,22 +109,30 @@ async def send_message(sid: str, req: Request):
         receipts.record(target, cfg.model, "ok", latency, "chat")
         _set_state(target, "idle")
 
+        # Fire cross-agent triggers on the specialist's output (e.g. Hawk CRITICAL
+        # -> Chief), regardless of how the agent was invoked. War-room provenance.
+        await triggers.evaluate(
+            {"id": f"t-{uuid.uuid4().hex[:8]}", "from": target, "to": "Team",
+             "content": specialist_text}, _model)
+
         if target == "Buddy":
             reply = specialist_text
             channel.publish("Buddy", "User", reply)
+        elif explicit:
+            # User explicitly asked for this agent — it answers AS itself; the
+            # frontend renders the bubble under that agent's name. Also drop a
+            # war-room copy for provenance (to="Team" -> not duplicated in chat).
+            reply = specialist_text
+            channel.publish(target, "Team", specialist_text)
         else:
-            # specialist's raw work is war-room ONLY (to="Team"); if it were
-            # to="User" the frontend would render it as a second chat bubble
-            # alongside Buddy's relay (Codex MAJOR). Buddy's relay is the only
-            # thing the user sees in the main chat.
-            spec_msg = channel.publish(target, "Team", specialist_text)
-            await triggers.evaluate(spec_msg, _model)  # e.g. Hawk CRITICAL -> Chief
+            # Inferred routing — specialist's raw work goes war-room only and
+            # Buddy relays to the chat (the only main-chat bubble).
+            channel.publish(target, "Team", specialist_text)
             buddy_cfg = _model("Buddy")
             same_model = (buddy_cfg.base_url == cfg.base_url
                           and buddy_cfg.model == cfg.model)
             if same_model:
-                # GLM-only branch: skip the extra paraphrase call to save latency;
-                # Buddy voices the specialist's answer directly.
+                # GLM-only: skip the extra paraphrase call; Buddy voices it.
                 reply = specialist_text
             else:
                 call_agent, call_kind = "Buddy", "relay"
@@ -234,8 +242,22 @@ async def post_session(req: Request):
     return {"ok": True}
 
 
+_STANDUP = (
+    "Hey Joshua! The whole squad just clocked in. Chief's got your priorities, "
+    "Hawk ran an overnight security pass, Radar's tracking new CVEs and deps, and "
+    "Bounty Hunter lined up a few fresh gigs. I'm on wellness as always. "
+    "What are we working on first?"
+)
+
+
 @config_app.post("/session-event")
 async def session_event(req: Request):
+    body = await req.json()
+    if body.get("event") == "start":
+        # Session-start standup: Buddy greets the user with the team roster the
+        # moment they hit START. Instant (templated) so there's no GLM wait;
+        # shows in chat + war-room, and voice.py --listen-feed speaks it.
+        channel.publish("Buddy", "User", _STANDUP)
     return {"ok": True}
 
 

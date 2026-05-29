@@ -40,10 +40,11 @@ function loadState(): SessionState {
 
 function defaultState(): SessionState {
   return {
-    // [buddies-reachy demo patch 4] Session active on first boot so ChatRoom's
-    // canSend (session.active && !isViewingPast) is true without pressing START.
-    active: true,
-    startTime: Date.now(),
+    // [buddies-reachy demo patch 4 — reverted] Session starts INACTIVE so the
+    // user clicks START, which fires the session-start standup (Buddy greets with
+    // the roster). Auto-active suppressed that. canSend becomes true after START.
+    active: false,
+    startTime: null,
     endedAt: null,
     breakStyle: 'pomodoro',
     totalBreaksTaken: 0,
