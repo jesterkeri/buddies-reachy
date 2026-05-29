@@ -97,6 +97,9 @@ async def send_message(sid: str, req: Request):
 
     # Triage ladder picks the specialist; Buddy is always the voice the user hears.
     target = triage.route(content)
+    # Track which call is in flight so an error receipt is attributed to the
+    # right agent/kind (specialist chat vs Buddy relay) — Codex MINOR.
+    call_agent, call_kind = target, "chat"
     try:
         cfg = _model(target)
         _set_state(target, "working")
@@ -123,6 +126,7 @@ async def send_message(sid: str, req: Request):
                 # Buddy voices the specialist's answer directly.
                 reply = specialist_text
             else:
+                call_agent, call_kind = "Buddy", "relay"
                 _set_state("Buddy", "working")
                 reply, r_latency = await timed_chat(
                     buddy_cfg,
@@ -134,9 +138,9 @@ async def send_message(sid: str, req: Request):
         # RuntimeError = missing 0G config (creds not yet funded/set in .env)
         _set_state(target, "idle")
         _set_state("Buddy", "idle")  # relay may have left Buddy 'working' (Codex MINOR)
-        receipts.record(target, getattr(_MODEL_CACHE.get(target), "model", "?"),
-                        "error", 0, "chat")
-        return {"agentResponse": {"text": f"({target} is unavailable: {e})",
+        receipts.record(call_agent, getattr(_MODEL_CACHE.get(call_agent), "model", "?"),
+                        "error", 0, call_kind)
+        return {"agentResponse": {"text": f"({call_agent} is unavailable: {e})",
                                   "responseId": f"err-{uuid.uuid4().hex[:8]}"}}
 
     rid = f"resp-{uuid.uuid4().hex[:10]}"

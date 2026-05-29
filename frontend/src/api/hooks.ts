@@ -276,6 +276,12 @@ export function useMessages(viewingSessionId?: string) {
           // Skip messages from before this session started
           if (msg.timestamp < sessionStart) { seenMessageIds.add(id); continue; }
 
+          // [buddies-reachy] to="Team" = war-room-only (specialist raw answers,
+          // ambient agent activity). The WarRoomTimeline renders these from the
+          // same feed; the main chat must NOT, or the specialist's raw answer
+          // duplicates Buddy's relay. Main chat shows only user<->Buddy(+agent->User).
+          if (msg.to === 'Team') { seenMessageIds.add(id); continue; }
+
           // Show agent-to-user messages (postToUser)
           if (msg.to === 'User') {
             const sendId = `${id}-send`;
