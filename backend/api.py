@@ -242,22 +242,36 @@ async def post_session(req: Request):
     return {"ok": True}
 
 
-_STANDUP = (
-    "Hey Joshua! The whole squad just clocked in. Chief's got your priorities, "
-    "Hawk ran an overnight security pass, Radar's tracking new CVEs and deps, and "
-    "Bounty Hunter lined up a few fresh gigs. I'm on wellness as always. "
-    "What are we working on first?"
-)
+# Session-start standup: ALL agents participate (Option 3). Each specialist posts
+# a status to the war-room (to="Team"), Chief first; then Buddy delivers the spoken
+# summary to the user (to="User"). Templated for instant playback on START (5 real
+# GLM calls would be ~2.5 min); swap to real per-agent calls once on fast models.
+_STANDUP_REPORTS = [
+    ("Chief", "Team",
+     "Morning standup. Priorities today: 1) the vault contract audit (P0), "
+     "2) the $5K Solana hackathon, 3) the SDK migration. I'll keep everyone synced."),
+    ("Hawk", "Team",
+     "Overnight security pass done — one CRITICAL reentrancy flag in the vault's "
+     "withdraw(), queued for your review."),
+    ("Radar", "Team",
+     "Tracking 3 new CVEs in your dependency tree plus a breaking change in the SDK. "
+     "Migration notes pulled and linked."),
+    ("Bounty Hunter", "Team",
+     "Scanned overnight: 3 live opportunities. Top match the $5K Solana hackathon at "
+     "87%. Want the breakdown?"),
+    ("Buddy", "User",
+     "Morning Joshua! Standup's in: Chief lined up three priorities, Hawk flagged a "
+     "critical bug in the vault contract, Radar's got new CVEs and an SDK change, and "
+     "Bounty Hunter found a $5K hackathon at 87% match. Where do you want to start?"),
+]
 
 
 @config_app.post("/session-event")
 async def session_event(req: Request):
     body = await req.json()
     if body.get("event") == "start":
-        # Session-start standup: Buddy greets the user with the team roster the
-        # moment they hit START. Instant (templated) so there's no GLM wait;
-        # shows in chat + war-room, and voice.py --listen-feed speaks it.
-        channel.publish("Buddy", "User", _STANDUP)
+        for frm, to, text in _STANDUP_REPORTS:
+            channel.publish(frm, to, text)
     return {"ok": True}
 
 
