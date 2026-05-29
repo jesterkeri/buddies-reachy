@@ -267,8 +267,11 @@ export function useMessages(viewingSessionId?: string) {
       try {
         // Read from shared cache (owned by useAutonomousPoller in Dashboard)
         const autoMsgs: any[] = queryClient.getQueryData(AUTONOMOUS_MESSAGES_KEY) || [];
-        const currentSession = loadSessionsIndex().find((s) => s.id === activeSessionId);
-        const sessionStart = currentSession?.startedAt || 0;
+        // [buddies-reachy] Use the SAME session-start reference the war-room and
+        // poller use (sessionStore.startTime), not the separate chat-session
+        // startedAt. They were racing, so the session-start standup passed the
+        // war-room filter but not the chat's. Now they agree.
+        const sessionStart = getSessionState().startTime || 0;
 
         for (const msg of autoMsgs) {
           const id = msg.id;
