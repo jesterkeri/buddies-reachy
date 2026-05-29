@@ -1,0 +1,8 @@
+# Optional voice/STT extras for reachy/voice.py --stt (not needed for the webapp
+# or the backend). Install only on the machine driving the robot/voice:
+#   pip install -r backend/requirements-voice.txt
+# 0G Whisper (OG_STT_* in .env) needs none of these beyond openai (already core).
+# These are ONLY for local mic capture + the local faster-whisper STT fallback.
+sounddevice>=0.4
+numpy>=1.26
+faster-whisper>=1.0

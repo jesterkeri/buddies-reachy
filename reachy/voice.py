@@ -18,6 +18,7 @@ STT (mic input) is wired in 3D; for now input is typed (the locked P0 fallback).
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -28,6 +29,13 @@ from reachy_adapter import ReachyBody
 
 CORE = "http://localhost:3000"
 CONFIG = "http://localhost:3001"
+
+# 0G Whisper STT config (optional). If unset, STT falls back to local
+# faster-whisper, and if that's absent too, to typed input.
+OG_STT_KEY = os.environ.get("OG_STT_KEY")
+OG_STT_BASE_URL = os.environ.get("OG_STT_BASE_URL")
+OG_STT_MODEL = os.environ.get("OG_STT_MODEL", "openai/whisper-large-v3")
+_SAMPLE_RATE = 16000
 
 # Strip emoji / pictographs so TTS never reads "fire emoji" etc. Buddy's voice
 # prompt converts most to cues, but this is the belt-and-suspenders pass.
@@ -106,20 +114,82 @@ def ask_buddy(session_id: str, text: str) -> tuple[str, str]:
     return ar.get("text", ""), ar.get("routedTo", "Buddy")
 
 
-# ── Input (STT hook for 3D; typed for now) ──
+# ── STT (3D): record mic -> transcribe via 0G Whisper or local faster-whisper ──
 
-def listen() -> str:
+def _record_until_enter(max_sec: int = 15) -> str | None:
+    """Record from the default mic until Enter (or max_sec), write a 16k mono wav,
+    return its path. Returns None if sounddevice/numpy aren't installed."""
+    try:
+        import sounddevice as sd
+        import numpy as np
+    except Exception:
+        print("[mic] sounddevice/numpy not installed — falling back to typing")
+        return None
+    import threading
+    import wave
+
+    print("[mic] recording... speak, then press Enter to stop")
+    frames = []
+    stop = threading.Event()
+    threading.Thread(target=lambda: (input(), stop.set()), daemon=True).start()
+    with sd.InputStream(samplerate=_SAMPLE_RATE, channels=1, dtype="int16") as stream:
+        while not stop.is_set() and len(frames) * 1024 / _SAMPLE_RATE < max_sec:
+            data, _ = stream.read(1024)
+            frames.append(data)
+    if not frames:
+        return None
+    audio = np.concatenate(frames)
+    path = os.path.join(os.path.dirname(__file__), "_stt_capture.wav")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(_SAMPLE_RATE)
+        w.writeframes(audio.tobytes())
+    return path
+
+
+def _transcribe(wav_path: str) -> str:
+    """0G Whisper if OG_STT_* is set, else local faster-whisper, else ''."""
+    if OG_STT_KEY and OG_STT_BASE_URL:
+        from openai import OpenAI
+        client = OpenAI(base_url=OG_STT_BASE_URL, api_key=OG_STT_KEY, max_retries=0)
+        with open(wav_path, "rb") as f:
+            tr = client.audio.transcriptions.create(model=OG_STT_MODEL, file=f)
+        return (getattr(tr, "text", "") or "").strip()
+    try:
+        from faster_whisper import WhisperModel
+        model = WhisperModel("base.en", device="cpu", compute_type="int8")
+        segments, _ = model.transcribe(wav_path)
+        return " ".join(s.text for s in segments).strip()
+    except Exception:
+        print("[stt] no 0G Whisper creds and faster-whisper unavailable — type instead")
+        return ""
+
+
+# ── Input: STT when enabled (with typed fallback), else typed ──
+
+def listen(use_stt: bool = False) -> str:
+    if use_stt:
+        input("you (press Enter to start talking)> ")
+        wav = _record_until_enter()
+        if wav:
+            text = _transcribe(wav)
+            if text:
+                print(f"you (heard)> {text}")
+                return text
+        print("[stt] nothing transcribed — type it")
     return input("you> ").strip()
 
 
 # ── Loops ──
 
-def conversation_loop(engine: str, body: ReachyBody) -> None:
+def conversation_loop(engine: str, body: ReachyBody, use_stt: bool = False) -> None:
     session = ensure_session()
-    print(f"[voice] session {session} — type to talk to Buddy, Ctrl-C to quit")
+    mode = "speak (STT)" if use_stt else "type"
+    print(f"[voice] session {session} — {mode} to talk to Buddy, Ctrl-C to quit")
     while True:
         try:
-            text = listen()
+            text = listen(use_stt=use_stt)
         except (EOFError, KeyboardInterrupt):
             print("\n[voice] bye")
             return
@@ -179,7 +249,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default="pyttsx3", choices=["pyttsx3", "piper"])
     ap.add_argument("--selftest", action="store_true", help="render a sample line to wav and exit")
-    ap.add_argument("--listen-feed", action="store_true", help="speak Buddy's proactive feed messages instead of the typed loop")
+    ap.add_argument("--listen-feed", action="store_true", help="speak Buddy's proactive feed messages instead of the conversation loop")
+    ap.add_argument("--stt", action="store_true", help="talk to Buddy by voice (mic + Whisper); falls back to typing")
     args = ap.parse_args()
 
     if args.selftest:
@@ -190,4 +261,4 @@ if __name__ == "__main__":
         if args.listen_feed:
             feed_poller(args.engine, body)
         else:
-            conversation_loop(args.engine, body)
+            conversation_loop(args.engine, body, use_stt=args.stt)
