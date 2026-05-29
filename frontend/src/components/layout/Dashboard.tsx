@@ -21,12 +21,15 @@ export default function Dashboard() {
   useAutonomousPoller();
 
   const handleAgentClick = (name: string) => {
+    // Clear any unconsumed chip prompt so the two prefill effects don't race.
+    setPendingPrompt(null);
     setPendingMention(name);
     setActiveTab('chat');
   };
 
   // Sidebar action chips prefill a real command into the chat (then user sends).
   const handleChipPrompt = (prompt: string) => {
+    setPendingMention(null);
     setPendingPrompt(prompt);
     setActiveTab('chat');
   };

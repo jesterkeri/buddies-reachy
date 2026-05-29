@@ -472,9 +472,10 @@ export function useSendMessage() {
         if (serverMsg.includes('rate') || serverMsg.includes('Limit') || serverMsg.includes('TPM') || serverMsg.includes('too large')) {
           displayMsg = `${targetAgent.name} hit a rate limit. Try again in a moment or use a shorter message.`;
         } else if (serverMsg.includes('Unauthorized') || serverMsg.includes('API key')) {
-          displayMsg = `${targetAgent.name} has an invalid API key. Check the Connect tab.`;
+          // CONNECT tab is hidden for the demo — point at the backend .env path.
+          displayMsg = `${targetAgent.name} has an invalid 0G credential. Check backend/.env (OG_KEY / OG_BASE_URL / OG_MODEL).`;
         } else if (serverMsg.includes('Not Found') || serverMsg.includes('404')) {
-          displayMsg = `${targetAgent.name} could not reach the AI provider. Check the model name and provider settings.`;
+          displayMsg = `${targetAgent.name} could not reach the 0G provider. Check OG_BASE_URL and OG_MODEL in backend/.env.`;
         } else {
           displayMsg = `Cannot reach ${targetAgent.name}. ${serverMsg || 'The agent may be offline or misconfigured.'}`;
         }

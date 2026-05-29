@@ -32,7 +32,15 @@ import receipts
 import director
 from tools import bounties
 
-_BOUNTY_INTENT = re.compile(r"\b(bount|hackath|gig|grant|opportunit|job)", re.IGNORECASE)
+# Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
+_BOUNTY_INTENT = re.compile(
+    r"\b("
+    r"bount(?:y|ies)|hackathon(?:s)?|opportunit(?:y|ies)|"
+    r"grant\s+program(?:s)?|freelance(?:\s+gig)?(?:s)?|"
+    r"job\s+opening(?:s)?"
+    r")\b",
+    re.IGNORECASE,
+)
 
 # ── In-memory state (resets on restart; demo-scoped) ──
 SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, messages: []}

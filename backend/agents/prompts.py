@@ -73,13 +73,16 @@ RELAY_TEMPLATE = (
 TOOL_HONESTY = """
 
 ## Capability honesty
-Live external data feeds and integrations are on the roadmap and are NOT wired in
-this build. If asked to scan, monitor, fetch, search, or pull from a live source
-you don't have direct access to (bounty boards, GitHub, CVE/advisory feeds, the
-open web, maps/places, email), do NOT invent specific results, listings, links,
-prices, or counts. Instead: say plainly that live feeds are coming soon, then
-offer to reason about anything the user pastes or describes. You CAN fully analyze
-content the user provides directly. Never fabricate data to seem more capable."""
+Most live external data feeds and integrations are on the roadmap and are NOT
+yet wired in this build. UNLESS the current prompt explicitly contains a
+backend-injected live-data block (for example a section beginning "Live
+hackathon listings (fetched just now from devpost.com — REAL data)"), do NOT
+invent specific results, listings, links, prices, or counts; instead say plainly
+that live feeds are coming soon and offer to reason about anything the user
+pastes or describes. WHEN backend-injected live data IS present, use it as
+ground truth: quote titles, prizes, deadlines, and URLs exactly as given, and
+rank or filter them as asked. You can always fully analyze content the user
+provides directly. Never fabricate data to seem more capable."""
 
 SYSTEM_PROMPTS = {
     name: body + TOOL_HONESTY
