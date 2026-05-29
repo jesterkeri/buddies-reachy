@@ -34,6 +34,12 @@ async def evaluate(msg: dict, resolve_model) -> None:
             )
             text, latency = await timed_chat(cfg, prompt, system=SYSTEM_PROMPTS["Chief"])
             receipts.record("Chief", cfg.model, "ok", latency, "trigger")
-            channel.publish("Chief", "User", text)
+            # War-room keeps Chief's provenance (to="Team"), but the user-facing
+            # announcement comes from Buddy so the chat stays user<->Buddy and
+            # voice.py --listen-feed (which speaks only Buddy->User) voices it.
+            channel.publish("Chief", "Team", text)
+            channel.publish(
+                "Buddy", "User",
+                f"Hawk just flagged a critical issue and Chief is reprioritizing. {text}")
         except (ChatError, RuntimeError):
             pass  # trigger is best-effort; never break the turn
