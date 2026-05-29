@@ -244,9 +244,20 @@ export function endCurrentSession(): void {
 
 export function deleteSession(sessionId: string): void {
   if (sessionId === activeSessionId) return; // can't delete active
+  // Local-first: wipe browser-side artifacts immediately so the UI updates.
   localStorage.removeItem(messagesKeyFor(sessionId));
   const sessions = loadSessionsIndex().filter((s) => s.id !== sessionId);
   saveSessionsIndex(sessions);
+
+  // P1.8: tell the backend to enqueue the remote/true-forget. Fire-and-forget
+  // by design — the backend's pending_tombstones queue + boot/timer drainer is
+  // the durability layer (plan v4 §10). 404 from backend means there was no
+  // memory artifact (e.g. session ended before P1.6 ever ran); harmless.
+  const user_id = getUserEntityId();
+  const qs = new URLSearchParams({ user_id }).toString();
+  fetch(`/api/sessions/${encodeURIComponent(sessionId)}?${qs}`, {
+    method: 'DELETE',
+  }).catch(() => {});
 }
 
 export function useMessages(viewingSessionId?: string) {

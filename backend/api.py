@@ -31,6 +31,8 @@ import autonomous
 import receipts
 import director
 import pending_log
+import memory
+import storage_client
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -219,6 +221,31 @@ async def get_states():
 @core_app.get("/api/receipts")
 async def get_receipts():
     return {"data": receipts.recent(50)}
+
+
+@core_app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str, user_id: str = ""):
+    """P1.8 — true-forget endpoint.
+
+    Path: DELETE /api/sessions/<session_id>?user_id=<uid>
+
+    Returns immediately with local-only language ("removed_from_active_memory");
+    the remote tombstone lands when `drain_pending_tombstones` next runs (boot +
+    5-min timer, P1.5).
+    """
+    if not user_id:
+        return JSONResponse(status_code=400, content={"error": "user_id required"})
+    try:
+        result = memory.delete_session(session_id, user_id)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+    # Best-effort: try draining now too, so a healthy sidecar removes the remote
+    # blob without waiting for the next timer tick. Quiet on failure.
+    try:
+        memory.drain_pending_tombstones(user_id)
+    except Exception:
+        pass
+    return result
 
 
 @core_app.post("/api/director/run")
