@@ -354,8 +354,8 @@ export function useMessages(viewingSessionId?: string) {
       // but stay blank in chat until the user sent their first message.
       return [...allMessages];
     },
-    staleTime: 3_000,
-    refetchInterval: isViewingPast ? false : 5_000, // Don't poll when viewing history
+    staleTime: 1_000,
+    refetchInterval: isViewingPast ? false : 1_500, // Don't poll when viewing history
   });
 }
 
@@ -587,8 +587,8 @@ export function useAutonomousPoller() {
   const { data } = useQuery({
     queryKey: AUTONOMOUS_MESSAGES_KEY,
     queryFn: getAutonomousMessages,
-    refetchInterval: 3_000,
-    staleTime: 2_000,
+    refetchInterval: 1_000,
+    staleTime: 500,
   });
 
   // Push new messages to INTEL activity feed (runs only when data reference changes)
