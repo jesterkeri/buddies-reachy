@@ -273,27 +273,30 @@ async def post_session(req: Request):
     return {"ok": True}
 
 
-# Session-start standup: ALL agents participate (Option 3). Each specialist posts
-# a status to the war-room (to="Team"), Chief first; then Buddy delivers the spoken
-# summary to the user (to="User"). Templated for instant playback on START (5 real
-# GLM calls would be ~2.5 min); swap to real per-agent calls once on fast models.
+# Session-start standup (Option 3 + Option 1 honest roster). Each specialist
+# announces presence in the war-room (to="Team"), Chief first; Buddy delivers
+# the spoken summary in chat (to="User"). NO fabricated specifics — agents
+# state capability and ask the user to hand them real work. The same content
+# every session is intentional here (templated for instant playback on START;
+# 5 real GLM-5 calls would be ~2.5 min). POST-HACKATHON: replace with real
+# per-agent calls that recall the previous session's activity (persisted), so
+# each standup is unique and references actual context.
 _STANDUP_REPORTS = [
     ("Chief", "Team",
-     "Morning standup. Priorities today: 1) the vault contract audit (P0), "
-     "2) the $5K Solana hackathon, 3) the SDK migration. I'll keep everyone synced."),
+     "Standup — I'm holding the priorities queue. Hand me a task or ask me to "
+     "plan the day."),
     ("Hawk", "Team",
-     "Overnight security pass done — one CRITICAL reentrancy flag in the vault's "
-     "withdraw(), queued for your review."),
+     "Online and armed. Paste a contract, PR, or diff and I'll lead with the "
+     "highest-severity issues I find."),
     ("Radar", "Team",
-     "Tracking 3 new CVEs in your dependency tree plus a breaking change in the SDK. "
-     "Migration notes pulled and linked."),
+     "Awake. Tell me a stack or paste a dep list and I'll flag what matters; "
+     "I can pull docs on anything you point me at."),
     ("Bounty Hunter", "Team",
-     "Scanned overnight: 3 live opportunities. Top match the $5K Solana hackathon at "
-     "87%. Want the breakdown?"),
+     "Ready to hunt. Ask me what hackathons or gigs are live — I pull live "
+     "listings from Devpost (real source, not example data)."),
     ("Buddy", "User",
-     "Morning Joshua! Standup's in: Chief lined up three priorities, Hawk flagged a "
-     "critical bug in the vault contract, Radar's got new CVEs and an SDK change, and "
-     "Bounty Hunter found a $5K hackathon at 87% match. Where do you want to start?"),
+     "Morning Joshua! Whole squad's online and standing by. What are we working "
+     "on first?"),
 ]
 
 
