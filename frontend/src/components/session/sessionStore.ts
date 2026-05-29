@@ -83,11 +83,30 @@ function fireLifecycle(event: 'start' | 'end'): void {
   });
 }
 
+// Lifecycle contract (persistence Phase 1 §2): include session_id + user_id +
+// timing so the backend can key the memory write/read against the right session.
+// session_id is the activeSessionId managed by hooks.ts (localStorage
+// 'buddies-active-session'); user_id is the entity id from
+// types/index.ts:getUserEntityId() (localStorage 'buddies-entity-id'). Read
+// straight from localStorage to avoid a circular import on hooks.ts.
 function notifyBackend(event: 'start' | 'end'): void {
+  let session_id = '';
+  let user_id = '';
+  try {
+    session_id = localStorage.getItem('buddies-active-session') || '';
+    user_id = localStorage.getItem('buddies-entity-id') || '';
+  } catch {}
   fetch(`${CONFIG_SERVER}/session-event`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ event, timestamp: Date.now() }),
+    body: JSON.stringify({
+      event,
+      session_id,
+      user_id,
+      started_at: state.startTime,
+      ended_at: event === 'end' ? state.endedAt ?? Date.now() : null,
+      timestamp: Date.now(),
+    }),
   }).catch(() => {});
 }
 

@@ -44,6 +44,11 @@ _BOUNTY_INTENT = re.compile(
 
 # ── In-memory state (resets on restart; demo-scoped) ──
 SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, messages: []}
+
+# Persistence Phase 1 §2: active frontend chat-sessions keyed by session_id from
+# the lifecycle event. Holds the per-session msg/channel buffers that will feed
+# the END summarizer (P1.6). Cleared on END once the memory write enqueues.
+ACTIVE_SESSIONS: dict[str, dict] = {}   # session_id -> {user_id, started_at, ended_at, channel_msgs, chat_msgs}
 AGENT_STATE: dict[str, dict] = {        # /api/buddies/states
     name: {"agentName": name, "status": "idle", "lastUpdated": int(time.time() * 1000)}
     for name in AGENT_NAMES
@@ -302,10 +307,40 @@ _STANDUP_REPORTS = [
 
 @config_app.post("/session-event")
 async def session_event(req: Request):
+    """Persistence Phase 1 §2 lifecycle contract.
+
+    Payload: {event, session_id, user_id, started_at, ended_at, timestamp}.
+    Maintains ACTIVE_SESSIONS so the END summarizer (P1.6) can flush the right
+    session's data to the right user's namespace. Tolerates missing fields for
+    backward compat with older clients.
+    """
     body = await req.json()
-    if body.get("event") == "start":
+    event = body.get("event")
+    session_id = body.get("session_id") or ""
+    user_id = body.get("user_id") or ""
+    started_at = body.get("started_at")
+    ended_at = body.get("ended_at")
+
+    if event == "start":
+        if session_id:
+            ACTIVE_SESSIONS[session_id] = {
+                "user_id": user_id,
+                "started_at": started_at,
+                "ended_at": None,
+                "channel_msgs": [],
+                "chat_msgs": [],
+            }
+            print(f"[session] start sid={session_id[:12]}... uid={user_id[:8]}... started_at={started_at}")
         for frm, to, text in _STANDUP_REPORTS:
             channel.publish(frm, to, text)
+
+    elif event == "end":
+        if session_id and session_id in ACTIVE_SESSIONS:
+            ACTIVE_SESSIONS[session_id]["ended_at"] = ended_at
+            print(f"[session] end sid={session_id[:12]}... ended_at={ended_at}")
+            # P1.6 will enqueue the memory-write job here.
+            # For now we leave the entry in ACTIVE_SESSIONS for inspection.
+
     return {"ok": True}
 
 
