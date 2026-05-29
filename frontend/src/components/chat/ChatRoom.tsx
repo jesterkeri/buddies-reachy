@@ -9,9 +9,11 @@ import TypingIndicator from './TypingIndicator';
 interface ChatRoomProps {
   pendingMention?: string | null;
   onMentionConsumed?: () => void;
+  pendingPrompt?: string | null;
+  onPromptConsumed?: () => void;
 }
 
-export default function ChatRoom({ pendingMention, onMentionConsumed }: ChatRoomProps = {}) {
+export default function ChatRoom({ pendingMention, onMentionConsumed, pendingPrompt, onPromptConsumed }: ChatRoomProps = {}) {
   const [viewingId, setViewingId] = useState<string | undefined>(undefined);
   const [showHistory, setShowHistory] = useState(false);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
@@ -202,6 +204,8 @@ export default function ChatRoom({ pendingMention, onMentionConsumed }: ChatRoom
           onCancelReply={() => setReplyTo(null)}
           pendingMention={pendingMention}
           onMentionConsumed={onMentionConsumed}
+          pendingPrompt={pendingPrompt}
+          onPromptConsumed={onPromptConsumed}
         />
       ) : (
         <div className="px-4 py-3 border-t text-center shadow-inner" style={{ borderColor: 'rgba(242,244,243,0.05)', backgroundColor: '#1A202C' }}>

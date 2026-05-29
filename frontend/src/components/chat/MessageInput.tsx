@@ -9,9 +9,11 @@ interface MessageInputProps {
   onCancelReply?: () => void;
   pendingMention?: string | null;
   onMentionConsumed?: () => void;
+  pendingPrompt?: string | null;
+  onPromptConsumed?: () => void;
 }
 
-export default function MessageInput({ onSend, disabled, replyTo, onCancelReply, pendingMention, onMentionConsumed }: MessageInputProps) {
+export default function MessageInput({ onSend, disabled, replyTo, onCancelReply, pendingMention, onMentionConsumed, pendingPrompt, onPromptConsumed }: MessageInputProps) {
   const [value, setValue] = useState('');
   const [showMentions, setShowMentions] = useState(false);
   const [mentionFilter, setMentionFilter] = useState('');
@@ -34,6 +36,15 @@ export default function MessageInput({ onSend, disabled, replyTo, onCancelReply,
       setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [pendingMention, onMentionConsumed]);
+
+  // Sidebar action chips prefill a full command (user can edit before sending).
+  useEffect(() => {
+    if (pendingPrompt) {
+      setValue(pendingPrompt);
+      onPromptConsumed?.();
+      setTimeout(() => inputRef.current?.focus(), 50);
+    }
+  }, [pendingPrompt, onPromptConsumed]);
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const text = e.target.value;

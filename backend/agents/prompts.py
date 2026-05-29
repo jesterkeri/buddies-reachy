@@ -66,12 +66,30 @@ RELAY_TEMPLATE = (
     "Attribute it to {agent} naturally. Do not add information they didn't give."
 )
 
+# Appended to every agent so they don't confidently fabricate live-data results
+# (bounty boards, GitHub, CVE feeds, the web, maps, email) — those integrations
+# are roadmap, not wired in this build. Agents stay fully capable on content the
+# user provides directly (e.g. Hawk auditing pasted code is real).
+TOOL_HONESTY = """
+
+## Capability honesty
+Live external data feeds and integrations are on the roadmap and are NOT wired in
+this build. If asked to scan, monitor, fetch, search, or pull from a live source
+you don't have direct access to (bounty boards, GitHub, CVE/advisory feeds, the
+open web, maps/places, email), do NOT invent specific results, listings, links,
+prices, or counts. Instead: say plainly that live feeds are coming soon, then
+offer to reason about anything the user pastes or describes. You CAN fully analyze
+content the user provides directly. Never fabricate data to seem more capable."""
+
 SYSTEM_PROMPTS = {
-    "Chief": CHIEF,
-    "Hawk": HAWK,
-    "Radar": RADAR,
-    "Bounty Hunter": BOUNTY_HUNTER,
-    "Buddy": BUDDY,
+    name: body + TOOL_HONESTY
+    for name, body in {
+        "Chief": CHIEF,
+        "Hawk": HAWK,
+        "Radar": RADAR,
+        "Bounty Hunter": BOUNTY_HUNTER,
+        "Buddy": BUDDY,
+    }.items()
 }
 
 AGENT_NAMES = ["Chief", "Hawk", "Radar", "Bounty Hunter", "Buddy"]

@@ -32,6 +32,26 @@ const AGENT_SKILLS: Record<string, string[]> = {
   Buddy: ['Breaks', 'Food', 'Morale'],
 };
 
+// Each chip prefills a real command into the chat (keyed "Agent:Skill"). Makes the
+// chips functional (start a real conversation) instead of decorative.
+const CHIP_PROMPTS: Record<string, string> = {
+  'Chief:Tasks': '@Chief what are my open tasks right now?',
+  'Chief:Priorities': '@Chief what should I prioritize today?',
+  'Chief:Meetings': '@Chief run a quick standup for the team.',
+  'Hawk:Security': '@Hawk run a security review on this code:\n',
+  'Hawk:Reviews': '@Hawk review this code and rate each issue by severity:\n',
+  'Hawk:Testing': '@Hawk suggest unit tests for this code:\n',
+  'Radar:Research': '@Radar research this for me: ',
+  'Radar:Docs': '@Radar summarize the docs for: ',
+  'Radar:CVEs': '@Radar what should I watch for security-wise in this stack: ',
+  'Bounty Hunter:Bounties': '@Bounty Hunter what kind of bounties fit my stack? (tell me your skills)',
+  'Bounty Hunter:Jobs': '@Bounty Hunter what roles should I look for with these skills: ',
+  'Bounty Hunter:Grants': '@Bounty Hunter what grant programs fit a project like: ',
+  'Buddy:Breaks': '@Buddy should I take a break soon?',
+  'Buddy:Food': '@Buddy I need a food idea — what do you suggest?',
+  'Buddy:Morale': '@Buddy hype me up, I need a boost.',
+};
+
 function EditableName({ agentKey }: { agentKey: string }) {
   const [editing, setEditing] = useState(false);
   const onboarding = getOnboardingState();
@@ -82,7 +102,7 @@ function EditableName({ agentKey }: { agentKey: string }) {
   );
 }
 
-export default function Sidebar() {
+export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: string) => void } = {}) {
   const { data: agents } = useAgents();
   const { data: states } = useAgentStates();
   const session = useSession();
@@ -342,20 +362,29 @@ export default function Sidebar() {
                 </div>
               </div>
 
-              {/* Skills */}
+              {/* Skills — click to prefill a real command into the chat */}
               <div className="flex flex-wrap gap-1 mt-1.5 ml-10">
-                {skills.map((skill) => (
-                  <span
-                    key={skill}
-                    className="text-[9px] font-mono font-bold px-2 py-0.5 border"
-                    style={{
-                      borderColor: isConnected ? 'rgba(242,244,243,0.15)' : 'rgba(228,25,55,0.2)',
-                      color: isConnected ? 'rgba(242,244,243,0.4)' : 'rgba(228,25,55,0.4)',
-                    }}
-                  >
-                    {skill}
-                  </span>
-                ))}
+                {skills.map((skill) => {
+                  const prompt = CHIP_PROMPTS[`${agent.name}:${skill}`];
+                  return (
+                    <button
+                      key={skill}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (prompt && onChipPrompt) onChipPrompt(prompt);
+                      }}
+                      disabled={!isConnected || !prompt}
+                      title={prompt ? `Ask ${agent.name}: ${skill}` : undefined}
+                      className="text-[9px] font-mono font-bold px-2 py-0.5 border transition-colors enabled:hover:bg-white/10 enabled:cursor-pointer disabled:cursor-default"
+                      style={{
+                        borderColor: isConnected ? 'rgba(242,244,243,0.15)' : 'rgba(228,25,55,0.2)',
+                        color: isConnected ? 'rgba(242,244,243,0.55)' : 'rgba(228,25,55,0.4)',
+                      }}
+                    >
+                      {skill}
+                    </button>
+                  );
+                })}
               </div>
 
             </div>
@@ -373,7 +402,7 @@ export default function Sidebar() {
       <div className="px-3 py-2 border-t-2 space-y-1" style={{ borderColor: 'rgba(242,244,243,0.1)' }}>
         <div className="flex items-center justify-between">
           <span className="text-[8px] font-mono" style={{ color: 'rgba(242,244,243,0.25)' }}>RUNTIME</span>
-          <span className="text-[8px] font-mono" style={{ color: '#22c55e' }}>ELIZAOS</span>
+          <span className="text-[8px] font-mono" style={{ color: '#22c55e' }}>0G COMPUTE</span>
         </div>
         <div className="flex items-center justify-between">
           <span className="text-[8px] font-mono" style={{ color: 'rgba(242,244,243,0.25)' }}>AGENTS</span>

@@ -12,9 +12,10 @@ const tabs: { id: TabId; label: string; enabled: boolean }[] = [
   { id: 'office', label: 'HQ', enabled: true },
   { id: 'tasks', label: 'MISSIONS', enabled: true },
   { id: 'activity', label: 'INTEL', enabled: true },
-  { id: 'session', label: 'GIT SESSION', enabled: true },
   { id: 'receipts', label: '0G LEDGER', enabled: true },
-  { id: 'connect', label: 'CONNECT', enabled: true },
+  // GIT SESSION (repo viewer, not wired to agent context) and CONNECT (provider
+  // config; we're all-0G, no BYO key) are hidden for the demo to avoid exposing
+  // unwired surfaces. START/END session controls remain in the header.
 ];
 
 function formatTimer(seconds: number): string {
