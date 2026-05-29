@@ -23,3 +23,6 @@ TASKS.md
 # os
 .DS_Store
 Thumbs.db
+
+# sidecar local-fs test artifacts
+sidecar/.test-storage/

@@ -1,0 +1,14 @@
+{
+  "name": "buddies-storage-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Storage sidecar for Buddies persistence — local-FS stub (Phase 1) → @0glabs/0g-storage-client (after smoke test). Always called over localhost HTTP by backend/storage_client.py.",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}
