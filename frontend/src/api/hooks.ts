@@ -347,7 +347,12 @@ export function useMessages(viewingSessionId?: string) {
         saveSessionsIndex(sessions);
       }
 
-      return allMessages;
+      // Return a NEW reference each tick so React Query's structural sharing
+      // sees a change. Returning the mutated module-level `allMessages` array
+      // (same reference) caused autonomous Buddy->User messages — like the
+      // session-start standup — to appear in the war-room (separate query)
+      // but stay blank in chat until the user sent their first message.
+      return [...allMessages];
     },
     staleTime: 3_000,
     refetchInterval: isViewingPast ? false : 5_000, // Don't poll when viewing history
