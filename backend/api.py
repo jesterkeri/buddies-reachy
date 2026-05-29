@@ -10,6 +10,7 @@ agent's reply is returned directly and rendered as Buddy in the UI.
 """
 
 import asyncio
+import re
 import uuid
 import time
 
@@ -29,6 +30,9 @@ import channel
 import autonomous
 import receipts
 import director
+from tools import bounties
+
+_BOUNTY_INTENT = re.compile(r"\b(bount|hackath|gig|grant|opportunit|job)", re.IGNORECASE)
 
 # ── In-memory state (resets on restart; demo-scoped) ──
 SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, messages: []}
@@ -104,8 +108,27 @@ async def send_message(sid: str, req: Request):
     try:
         cfg = _model(target)
         _set_state(target, "working")
+
+        # Real tool: if Bounty Hunter is asked about live opportunities, fetch
+        # actual hackathons from Devpost and inject them as ground truth before
+        # the LLM ranks them. Replaces the fabrication path for at least one
+        # specialist (Codex audit's #1 hallucination risk).
+        augmented = content
+        if target == "Bounty Hunter" and _BOUNTY_INTENT.search(content):
+            loop = asyncio.get_running_loop()
+            items = await loop.run_in_executor(None, bounties.fetch_devpost)
+            if items:
+                channel.publish("Bounty Hunter", "Team",
+                                f"Pulled {len(items)} live hackathons from "
+                                f"devpost.com — ranking now.")
+                augmented = (
+                    f"{content}\n\n{bounties.format_listings(items)}\n\n"
+                    "Rank these for me. Lead with the top match, include the prize "
+                    "amount, deadline, and the live URL exactly as given."
+                )
+
         specialist_text, latency = await timed_chat(
-            cfg, content, system=SYSTEM_PROMPTS[target])
+            cfg, augmented, system=SYSTEM_PROMPTS[target])
         receipts.record(target, cfg.model, "ok", latency, "chat")
         _set_state(target, "idle")
 
