@@ -27,10 +27,10 @@ import triage
 import triggers
 import channel
 import autonomous
+import receipts
 
 # ── In-memory state (resets on restart; demo-scoped) ──
 SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, messages: []}
-RECEIPTS: list[dict] = []               # 0G call receipt trail (Codex-C)
 AGENT_STATE: dict[str, dict] = {        # /api/buddies/states
     name: {"agentName": name, "status": "idle", "lastUpdated": int(time.time() * 1000)}
     for name in AGENT_NAMES
@@ -57,12 +57,6 @@ def _now() -> int:
 def _set_state(name: str, status: str, task: str | None = None):
     AGENT_STATE[name] = {"agentName": name, "status": status,
                          "currentTask": task, "lastUpdated": _now()}
-
-
-def _record_receipt(agent: str, model: str, status: str, latency_ms: int, kind: str):
-    RECEIPTS.append({"agent": agent, "provider": "0g", "model": model,
-                     "status": status, "latencyMs": latency_ms, "kind": kind,
-                     "timestamp": _now()})
 
 
 # ════════════════════════════ CORE APP (:3000) ════════════════════════════
@@ -108,15 +102,18 @@ async def send_message(sid: str, req: Request):
         _set_state(target, "working")
         specialist_text, latency = await timed_chat(
             cfg, content, system=SYSTEM_PROMPTS[target])
-        _record_receipt(target, cfg.model, "ok", latency, "chat")
+        receipts.record(target, cfg.model, "ok", latency, "chat")
         _set_state(target, "idle")
 
         if target == "Buddy":
             reply = specialist_text
             channel.publish("Buddy", "User", reply)
         else:
-            # specialist's raw work shows in the war-room feed
-            spec_msg = channel.publish(target, "User", specialist_text)
+            # specialist's raw work is war-room ONLY (to="Team"); if it were
+            # to="User" the frontend would render it as a second chat bubble
+            # alongside Buddy's relay (Codex MAJOR). Buddy's relay is the only
+            # thing the user sees in the main chat.
+            spec_msg = channel.publish(target, "Team", specialist_text)
             await triggers.evaluate(spec_msg, _model)  # e.g. Hawk CRITICAL -> Chief
             buddy_cfg = _model("Buddy")
             same_model = (buddy_cfg.base_url == cfg.base_url
@@ -131,12 +128,13 @@ async def send_message(sid: str, req: Request):
                     buddy_cfg,
                     RELAY_TEMPLATE.format(agent=target, content=specialist_text),
                     system=SYSTEM_PROMPTS["Buddy"], max_tokens=600)
-                _record_receipt("Buddy", buddy_cfg.model, "ok", r_latency, "relay")
+                receipts.record("Buddy", buddy_cfg.model, "ok", r_latency, "relay")
                 _set_state("Buddy", "idle")
     except (ChatError, RuntimeError) as e:
         # RuntimeError = missing 0G config (creds not yet funded/set in .env)
         _set_state(target, "idle")
-        _record_receipt(target, getattr(_MODEL_CACHE.get(target), "model", "?"),
+        _set_state("Buddy", "idle")  # relay may have left Buddy 'working' (Codex MINOR)
+        receipts.record(target, getattr(_MODEL_CACHE.get(target), "model", "?"),
                         "error", 0, "chat")
         return {"agentResponse": {"text": f"({target} is unavailable: {e})",
                                   "responseId": f"err-{uuid.uuid4().hex[:8]}"}}
@@ -162,7 +160,7 @@ async def get_states():
 
 @core_app.get("/api/receipts")
 async def get_receipts():
-    return {"data": RECEIPTS[-50:]}
+    return {"data": receipts.recent(50)}
 
 
 # ═══════════════════════════ CONFIG APP (:3001) ═══════════════════════════
@@ -204,7 +202,7 @@ async def post_config(req: Request):
 
 @config_app.post("/config/test")
 async def test_config(req: Request):
-    return {"ok": True}
+    return {"success": True}  # SettingsPage checks data.success (Codex MINOR)
 
 
 @config_app.get("/session")

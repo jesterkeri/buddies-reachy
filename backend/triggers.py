@@ -11,8 +11,9 @@ make the follow-up LLM call without importing api.py (avoids a cycle).
 import re
 
 import channel
+import receipts
 from agents.prompts import SYSTEM_PROMPTS
-from chat import async_chat_once, ChatError
+from chat import timed_chat, ChatError
 
 _CRITICAL_RE = re.compile(r"\bCRITICAL\b", re.IGNORECASE)
 
@@ -31,7 +32,8 @@ async def evaluate(msg: dict, resolve_model) -> None:
                 "Reprioritize the team in 2 sentences: bump this to P0 and say who you're "
                 "putting on it."
             )
-            text = await async_chat_once(cfg, prompt, system=SYSTEM_PROMPTS["Chief"])
+            text, latency = await timed_chat(cfg, prompt, system=SYSTEM_PROMPTS["Chief"])
+            receipts.record("Chief", cfg.model, "ok", latency, "trigger")
             channel.publish("Chief", "User", text)
         except (ChatError, RuntimeError):
             pass  # trigger is best-effort; never break the turn

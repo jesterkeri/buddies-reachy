@@ -20,7 +20,16 @@ Addresses/tokens are trimmed (Vercel-style paste-newline guard).
 import os
 from dataclasses import dataclass
 
+from dotenv import load_dotenv
+
 from agents.prompts import AGENT_NAMES
+
+# Load the repo-root .env (parent of backend/) before resolving any model config.
+# Without this, a filled .env is ignored and every live call returns "missing 0G
+# config". Also falls back to a .env in backend/ or cwd if present.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(_REPO_ROOT, ".env"))
+load_dotenv()  # also pick up backend/.env or cwd .env if that's where it lives
 
 
 def _env(*names: str) -> str | None:
