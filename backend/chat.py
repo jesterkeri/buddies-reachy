@@ -27,7 +27,10 @@ async def async_chat_once(
     prompt: str,
     *,
     system: str | None = None,
-    timeout: float = 30.0,
+    timeout: float = 90.0,   # GLM-5 reasoning at max_tokens=2000 runs ~30s and
+                              # longer prompts exceed 30s; 90s avoids false timeouts.
+                              # Fast instruct models return in <2s so this only
+                              # matters in the GLM-only fallback.
     max_tokens: int = 2000,
 ) -> str:
     """One chat completion against an agent's 0G provider. Returns reply text."""
@@ -61,8 +64,11 @@ async def async_chat_once(
 
 
 async def timed_chat(cfg: ModelConfig, prompt: str, *, system: str | None = None,
-                     max_tokens: int = 2000) -> tuple[str, int]:
-    """Like async_chat_once but also returns latency_ms (for the receipt trail)."""
+                     max_tokens: int = 2000, timeout: float = 90.0) -> tuple[str, int]:
+    """Like async_chat_once but also returns latency_ms (for the receipt trail).
+    `timeout` is forwarded so callers (e.g. the Director precompute) can fail-fast
+    on a slow reasoning model and fall back to canned content."""
     start = time.monotonic()
-    text = await async_chat_once(cfg, prompt, system=system, max_tokens=max_tokens)
+    text = await async_chat_once(cfg, prompt, system=system, max_tokens=max_tokens,
+                                 timeout=timeout)
     return text, int((time.monotonic() - start) * 1000)

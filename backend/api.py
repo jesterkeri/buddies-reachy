@@ -28,6 +28,7 @@ import triggers
 import channel
 import autonomous
 import receipts
+import director
 
 # ── In-memory state (resets on restart; demo-scoped) ──
 SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, messages: []}
@@ -165,6 +166,20 @@ async def get_states():
 @core_app.get("/api/receipts")
 async def get_receipts():
     return {"data": receipts.recent(50)}
+
+
+@core_app.post("/api/director/run")
+async def director_run():
+    # Kicks off the scripted demo scene; returns immediately, plays out async.
+    if director.is_running():
+        return {"started": False, "reason": "already running"}
+    asyncio.create_task(director.run_demo(_model))
+    return {"started": True}
+
+
+@core_app.get("/api/director/status")
+async def director_status():
+    return {"running": director.is_running()}
 
 
 # ═══════════════════════════ CONFIG APP (:3001) ═══════════════════════════
