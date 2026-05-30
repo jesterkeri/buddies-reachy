@@ -33,6 +33,7 @@ import director
 import pending_log
 import memory
 import storage_client
+import summarizer
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -314,41 +315,20 @@ async def post_session(req: Request):
     return {"ok": True}
 
 
-# Session-start standup (Option 3 + Option 1 honest roster). Each specialist
-# announces presence in the war-room (to="Team"), Chief first; Buddy delivers
-# the spoken summary in chat (to="User"). NO fabricated specifics — agents
-# state capability and ask the user to hand them real work. The same content
-# every session is intentional here (templated for instant playback on START;
-# 5 real GLM-5 calls would be ~2.5 min). POST-HACKATHON: replace with real
-# per-agent calls that recall the previous session's activity (persisted), so
-# each standup is unique and references actual context.
-_STANDUP_REPORTS = [
-    ("Chief", "Team",
-     "Standup — I'm holding the priorities queue. Hand me a task or ask me to "
-     "plan the day."),
-    ("Hawk", "Team",
-     "Online and armed. Paste a contract, PR, or diff and I'll lead with the "
-     "highest-severity issues I find."),
-    ("Radar", "Team",
-     "Awake. Tell me a stack or paste a dep list and I'll flag what matters; "
-     "I can pull docs on anything you point me at."),
-    ("Bounty Hunter", "Team",
-     "Ready to hunt. Ask me what hackathons or gigs are live — I pull live "
-     "listings from Devpost (real source, not example data)."),
-    ("Buddy", "User",
-     "Morning Joshua! Whole squad's online and standing by. What are we working "
-     "on first?"),
-]
-
-
 @config_app.post("/session-event")
 async def session_event(req: Request):
     """Persistence Phase 1 §2 lifecycle contract.
 
     Payload: {event, session_id, user_id, started_at, ended_at, timestamp}.
-    Maintains ACTIVE_SESSIONS so the END summarizer (P1.6) can flush the right
-    session's data to the right user's namespace. Tolerates missing fields for
-    backward compat with older clients.
+
+    START (P1.7): two-stage append-only standup — a "memory sync" placeholder,
+    then the standup itself (memory-aware when BUDDIES_REAL_STANDUP=1 and the
+    7-day window is non-empty, else the templated honest roster), then a
+    decrypt-failure notice if any recalled session failed to decrypt.
+
+    END (P1.6): hand the session's pending log to the background summarizer,
+    which writes the encrypted .md to storage and deletes the pending log. Run
+    as a background task so a slow (GLM) summary never blocks the frontend.
     """
     body = await req.json()
     event = body.get("event")
@@ -370,20 +350,61 @@ async def session_event(req: Request):
             pending_log.set_current(session_id)
             pending_log.append_current("lifecycle", {"event": "start", "user_id": user_id, "started_at": started_at})
             print(f"[session] start sid={session_id[:12]}... uid={user_id[:8]}... started_at={started_at}")
-        for frm, to, text in _STANDUP_REPORTS:
+
+        # Stage 1 (append-only UX): placeholder while memory is consulted. In the
+        # templated path this is instant; in the memory path it's a read_window
+        # (no LLM call) so still sub-second on any model.
+        if summarizer.real_standup_enabled() and user_id:
+            channel.publish("Buddy", "User", "Memory sync started — catching up on our recent sessions...")
+
+        # Stage 2: the standup itself.
+        reports, failed, mode = summarizer.build_standup(user_id)
+        for frm, to, text in reports:
             channel.publish(frm, to, text)
+
+        # Decrypt-failure notice (plan v4 §10): honest, non-alarming.
+        if failed:
+            channel.publish(
+                "Buddy", "User",
+                f"Heads up — {len(failed)} earlier session"
+                f"{'s' if len(failed) != 1 else ''} couldn't be read back this "
+                "time (skipped, nothing lost from the others).")
+        print(f"[session] standup mode={mode} reports={len(reports)} failed={len(failed)}")
 
     elif event == "end":
         if session_id and session_id in ACTIVE_SESSIONS:
             ACTIVE_SESSIONS[session_id]["ended_at"] = ended_at
             pending_log.append_current("lifecycle", {"event": "end", "ended_at": ended_at})
             print(f"[session] end sid={session_id[:12]}... ended_at={ended_at}")
-            # P1.6 will read pending_log.read(session_id) here, summarize, and
-            # call pending_log.delete(session_id) on success. For now leave both
-            # ACTIVE_SESSIONS entry and pending log intact for inspection.
             pending_log.set_current(None)
+            # P1.6: summarize + persist in the background so a slow (GLM) call
+            # never blocks the END response. Crash recovery (recover_orphans on
+            # boot) re-finalizes anything this task fails to complete.
+            sess = ACTIVE_SESSIONS.get(session_id) or {}
+            asyncio.create_task(_finalize_in_background(
+                session_id, user_id or sess.get("user_id") or "",
+                sess.get("started_at"), ended_at,
+            ))
 
     return {"ok": True}
+
+
+async def _finalize_in_background(session_id: str, user_id: str,
+                                  started_at, ended_at) -> None:
+    """Wrap finalize_session so a background-task exception can't go unobserved."""
+    try:
+        result = await summarizer.finalize_session(
+            session_id, user_id, started_at=started_at, ended_at=ended_at)
+        print(f"[memory] finalize sid={session_id[:12]}... -> {result.get('status')} "
+              f"mode={result.get('mode', '-')}")
+        # Best-effort: drain any queued remote tombstones while we're here.
+        if user_id:
+            try:
+                memory.drain_pending_tombstones(user_id)
+            except Exception:
+                pass
+    except Exception as e:  # pragma: no cover — never crash the event loop
+        print(f"[memory] finalize FAILED sid={session_id[:12]}...: {e}")
 
 
 @config_app.post("/onboarding")
@@ -400,6 +421,24 @@ async def _start_autonomous():
     tasks = await autonomous.start(_STOP, _model)
     if tasks:
         print(f"[buddies] autonomous loops running ({len(tasks)} tasks)")
+
+    # P1.6 crash recovery (plan v4 §5): finalize any pending log left behind by a
+    # kill mid-session. Each orphan that still has a recoverable user_id is
+    # summarized + stored in the background; one with no user_id (started before
+    # the lifecycle event landed) is dropped to avoid an un-namespaceable write.
+    try:
+        orphans = summarizer.recover_orphans().get("orphans", [])
+    except Exception as e:
+        orphans = []
+        print(f"[memory] orphan scan failed: {e}")
+    for o in orphans:
+        sid, uid = o.get("session_id", ""), o.get("user_id", "")
+        if uid:
+            print(f"[memory] recovering orphan session sid={sid[:12]}...")
+            asyncio.create_task(_finalize_in_background(sid, uid, o.get("started_at"), None))
+        else:
+            print(f"[memory] orphan sid={sid[:12]}... has no user_id — dropping pending log")
+            pending_log.delete(sid)
 
 
 async def run():
