@@ -415,11 +415,13 @@ export function disconnectRepo(): void {
 }
 
 function syncToBackend(): void {
+  // The PAT stays in the browser — all GitHub calls are client-side, so the
+  // backend never needs it (Codex MAJOR: don't POST credentials that the server
+  // only ignores). Sync just the non-secret connection metadata.
   fetch(`${CONFIG_SERVER}/session`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      githubToken: state.githubToken,
       repoUrl: state.repoUrl,
       repoConnected: state.repoConnected,
       repoFullName: state.repoInfo?.fullName || '',

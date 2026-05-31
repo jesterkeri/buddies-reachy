@@ -42,9 +42,9 @@ export default function MemorySettings() {
           {/* Header */}
           <div className="panel p-3 border-2 border-[--color-ink] flex items-center justify-between" style={{ backgroundColor: '#2BB6B3' }}>
             <div>
-              <p className="font-display text-lg text-[--color-ink]">0G STORAGE · MEMORY</p>
+              <p className="font-display text-lg text-[--color-ink]">0G · MEMORY</p>
               <p className="text-[10px] font-mono text-[--color-ink]/70 mt-0.5">
-                Sessions are saved to 0G storage as encrypted notes. The team recalls the last 7 days so they pick up where you left off.
+                Sessions are saved as encrypted notes (0G-compatible storage). The team recalls the last 7 days so they pick up where you left off.
               </p>
             </div>
             <button
@@ -128,7 +128,7 @@ export default function MemorySettings() {
           </div>
 
           <p className="text-[9px] font-mono text-white/30 text-center">
-            Forget = true delete. The note is removed from 0G storage and the team stops recalling it. This cannot be undone.
+            Forget removes the note from active memory and queues its remote takedown; the team stops recalling it right away. This cannot be undone.
           </p>
         </div>
   );

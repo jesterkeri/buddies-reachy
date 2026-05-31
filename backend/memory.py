@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -40,6 +41,24 @@ import storage_client
 
 
 SCHEMA_VERSION = 2
+
+# ── Identifier validation (Codex CRITICAL) ───────────────────────────────
+# user_id and session_id originate in the frontend and are composed into BOTH
+# filesystem paths (index/<uid>.ndjson) and logical storage keys
+# (sessions/<uid>/<sid>.md). A crafted value with "/", "\", "..", or stray
+# separators could escape a namespace or collide across users. Allow only a
+# conservative slug charset; pending_log._path guards session_id similarly.
+_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _validate_id(value: str, *, kind: str) -> str:
+    if (not value or value in (".", "..") or "/" in value or "\\" in value
+            or not _ID_RE.match(value)):
+        raise ValueError(
+            f"invalid {kind}: must be 1-128 chars of [A-Za-z0-9._-], "
+            "no path separators")
+    return value
+
 
 # ── Filesystem layout ────────────────────────────────────────────────────
 
@@ -64,6 +83,8 @@ def _aad_tomb(user_id: str) -> bytes:         return f"tomb:{user_id}".encode()
 def _aad_pendtomb(user_id: str) -> bytes:     return f"pendtomb:{user_id}".encode()
 def _aad_session(user_id: str, session_id: str) -> bytes:
     return f"session:{user_id}:{session_id}".encode()
+def _aad_remote_tomb(user_id: str, session_id: str) -> bytes:
+    return f"tombstone:{user_id}:{session_id}".encode()
 
 
 def _logical_session_key(user_id: str, session_id: str) -> str:
@@ -188,6 +209,8 @@ def write_session(session_id: str, user_id: str, plaintext_md: str, *,
     The .md plaintext should already have the YAML front matter (P1.6 generates it)."""
     if not session_id or not user_id:
         raise ValueError("session_id and user_id required")
+    _validate_id(user_id, kind="user_id")
+    _validate_id(session_id, kind="session_id")
     if started_at is None:
         started_at = _now_ms()
     if ended_at is None:
@@ -222,6 +245,7 @@ def read_window(user_id: str, *, days: int = 7,
     but decryption failed (corruption / key rotation). P1.7 publishes a
     System/Buddy notice when this is non-empty.
     """
+    _validate_id(user_id, kind="user_id")
     if now_ms is None:
         now_ms = _now_ms()
     cutoff = now_ms - days * 86_400_000
@@ -254,6 +278,8 @@ def delete_session(session_id: str, user_id: str) -> dict:
     session is a no-op."""
     if not session_id or not user_id:
         raise ValueError("session_id and user_id required")
+    _validate_id(user_id, kind="user_id")
+    _validate_id(session_id, kind="session_id")
 
     # Find the most recent SESSION_WRITTEN for this session_id
     journal = _read_all(_index_path(user_id), _aad_index(user_id))
@@ -292,6 +318,7 @@ def delete_session(session_id: str, user_id: str) -> dict:
 def drain_pending_tombstones(user_id: str, *, max_per_call: int = 50) -> dict:
     """Try to fulfil each queued tombstone. Successful entries are removed;
     failed entries stay queued with incremented `attempts` + last_error."""
+    _validate_id(user_id, kind="user_id")
     queue = _read_all(_pending_tombstones_path(user_id), _aad_pendtomb(user_id))
     if not queue:
         return {"drained": 0, "remaining": 0}
@@ -303,13 +330,20 @@ def drain_pending_tombstones(user_id: str, *, max_per_call: int = 50) -> dict:
         rh = entry.get("root_hash")
         try:
             storage_client.delete(rh)  # delete or unpin
-            tomb_bytes = json.dumps({
-                "session_id": sid, "user_id": user_id, "forgotten_at": _now_ms(),
-            }).encode()
+            # Encrypt the tombstone marker (Codex MAJOR): the body is ciphertext
+            # so storage never learns user/session deletion metadata. Resurrection
+            # logic only reads the KEY name from list_prefix, never the body, so
+            # encrypting the payload is transparent to the fold.
+            tomb_bytes = _encrypt(
+                json.dumps({
+                    "session_id": sid, "user_id": user_id, "forgotten_at": _now_ms(),
+                }).encode(),
+                aad=_aad_remote_tomb(user_id, sid),
+            )
             storage_client.put(
                 tomb_bytes,
                 logical_key=_logical_tombstone_key(user_id, sid),
-                content_type="application/json",
+                content_type="application/octet-stream",
             )
             drained += 1
         except Exception as e:
@@ -326,6 +360,7 @@ def rebuild_index(user_id: str) -> dict:
     """Fold the journal from object listing under the tombstone set. Plan v4
     §6.3 rule: tombstones ALWAYS WIN, regardless of object existence on
     storage. Called only when the local journal is missing/corrupted."""
+    _validate_id(user_id, kind="user_id")
     forbidden = _load_tombstone_session_ids(user_id)
     try:
         items = storage_client.list_prefix(f"sessions/{user_id}/")
