@@ -33,7 +33,7 @@ export interface AgentState {
   lastUpdated: number;
 }
 
-export type TabId = 'chat' | 'office' | 'tasks' | 'activity' | 'session' | 'connect' | 'receipts';
+export type TabId = 'chat' | 'office' | 'tasks' | 'activity' | 'session' | 'connect' | 'receipts' | 'settings';
 
 export function getAgentColor(name: string): string {
   return AGENT_COLORS[name] || '#64748b';

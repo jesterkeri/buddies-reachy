@@ -147,6 +147,13 @@ async def send_message(sid: str, req: Request):
                     "amount, deadline, and the live URL exactly as given."
                 )
 
+        # Inject this session's cached 0G memory (prior-session briefs) as
+        # trusted context so the agent recalls instead of denying memory. Cached
+        # at session START; empty for a brand-new user with no stored history.
+        mem_ctx = (ACTIVE_SESSIONS.get(sid) or {}).get("memory_context") or ""
+        if mem_ctx:
+            augmented = f"{mem_ctx}\n\n---\n\n{augmented}"
+
         specialist_text, latency = await timed_chat(
             cfg, augmented, system=SYSTEM_PROMPTS[target])
         receipts.record(target, cfg.model, "ok", latency, "chat")
@@ -247,6 +254,34 @@ async def delete_session(session_id: str, user_id: str = ""):
     except Exception:
         pass
     return result
+
+
+@core_app.get("/api/memory/sessions")
+async def memory_sessions(user_id: str = ""):
+    """List the user's stored sessions in the 7-day recall window (for the
+    Settings > 0G MEMORY panel). Decrypts off the event loop."""
+    if not user_id:
+        return {"sessions": [], "decrypt_failed": []}
+    loop = asyncio.get_running_loop()
+    sessions, failed = await loop.run_in_executor(
+        None, lambda: summarizer.session_summaries(user_id))
+    return {"sessions": sessions, "decrypt_failed": failed}
+
+
+@core_app.post("/api/memory/recall")
+async def memory_recall(user_id: str = ""):
+    """0G RECALL button — read the window and post Chief's recap to the channel
+    (shows in chat when a session is live, and in the war-room). Returns the
+    sessions so the Settings panel can render them inline too."""
+    if not user_id:
+        return JSONResponse(status_code=400, content={"error": "user_id required"})
+    loop = asyncio.get_running_loop()
+    sessions, failed = await loop.run_in_executor(
+        None, lambda: summarizer.session_summaries(user_id))
+    text = summarizer.recall_recap_text(sessions)
+    channel.publish("Chief", "User", text)
+    return {"recalled": len(sessions), "text": text,
+            "sessions": sessions, "decrypt_failed": failed}
 
 
 @core_app.post("/api/director/run")
@@ -370,6 +405,21 @@ async def session_event(req: Request):
                 f"{'s' if len(failed) != 1 else ''} couldn't be read back this "
                 "time (skipped, nothing lost from the others).")
         print(f"[session] standup mode={mode} reports={len(reports)} failed={len(failed)}")
+
+        # Cache the recalled memory ONCE per session (read off the hot path) so
+        # every chat turn this session can inject it without a storage round-trip.
+        # This is what makes agents answer "what did we discuss last time?" from
+        # real 0G memory instead of the goldfish "no memory" reply.
+        if session_id and user_id:
+            try:
+                loop = asyncio.get_running_loop()
+                mem_ctx = await loop.run_in_executor(
+                    None, lambda: summarizer.memory_context_block(user_id))
+                ACTIVE_SESSIONS[session_id]["memory_context"] = mem_ctx
+                if mem_ctx:
+                    print(f"[session] memory context cached ({mem_ctx.count(chr(10))} lines)")
+            except Exception as e:
+                print(f"[session] memory context skipped: {e}")
 
     elif event == "end":
         if session_id and session_id in ACTIVE_SESSIONS:

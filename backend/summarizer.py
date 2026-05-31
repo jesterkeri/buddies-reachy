@@ -24,6 +24,7 @@ memory.write_session, so the read side (read_window) is flag-agnostic.
 from __future__ import annotations
 
 import os
+import time
 
 import pending_log
 import memory
@@ -350,3 +351,78 @@ def build_standup(user_id: str) -> tuple[list[tuple[str, str, str]], list[str], 
          f"first — pick that back up, or something new?"),
     ]
     return reports, failed, "memory"
+
+
+# ── On-demand recall (0G RECALL button + live-chat memory injection) ──────
+#
+# These are flag-INDEPENDENT: the carry_forward_brief is cached at END even
+# when BUDDIES_REAL_STANDUP is off, so recall works without any LLM call.
+
+def _date_label(ms: int | None) -> str:
+    if not ms:
+        return "recently"
+    try:
+        return time.strftime("%b %d", time.localtime(ms / 1000))
+    except Exception:
+        return "recently"
+
+
+def session_summaries(user_id: str) -> tuple[list[dict], list[str]]:
+    """The 7-day window flattened to plain dicts for the Settings UI + recall
+    endpoint. Returns (sessions, decrypt_failed_ids)."""
+    if not user_id:
+        return [], []
+    try:
+        entries, failed = memory.read_window(user_id, days=7)
+    except Exception:
+        return [], []
+    out = []
+    for e in entries:
+        fm = e.front_matter or {}
+        out.append({
+            "session_id": e.session_id,
+            "started_at": e.started_at,
+            "ended_at": e.ended_at,
+            "date": _date_label(e.ended_at),
+            "agents": fm.get("agents") or [],
+            "topics": fm.get("topics") or [],
+            "brief": (fm.get("carry_forward_brief") or "").strip(),
+        })
+    return out, failed
+
+
+def recall_recap_text(sessions: list[dict]) -> str:
+    """Chief's spoken recap for the 0G RECALL button. Deterministic, honest."""
+    if not sessions:
+        return ("I checked our 0G storage — nothing's saved from the last 7 days "
+                "yet. Once we finish a session it'll be here to pick up next time.")
+    n = len(sessions)
+    lines = [f"Pulling {n} session{'s' if n != 1 else ''} from our 0G storage:"]
+    for s in sessions:
+        brief = s.get("brief") or (", ".join(s.get("topics") or []) or "general work")
+        lines.append(f"- {s.get('date')}: {brief}")
+    lines.append("Want to pick any of these back up?")
+    return "\n".join(lines)
+
+
+def memory_context_block(user_id: str, *, max_sessions: int = 5) -> str:
+    """Compact, TRUSTED memory block injected into live-chat prompts so agents
+    actually recall prior sessions (instead of the goldfish 'no memory' answer).
+    Built from the cached briefs — no LLM call. Returns '' when nothing stored.
+
+    The preamble carves memory out of the TOOL_HONESTY suffix: live integrations
+    are still roadmap, but persistent memory via 0G storage is REAL and present."""
+    sessions, _ = session_summaries(user_id)
+    if not sessions:
+        return ""
+    lines = []
+    for s in sessions[:max_sessions]:
+        topics = ", ".join(s.get("topics") or []) or "general"
+        brief = s.get("brief") or ""
+        lines.append(f"- {s.get('date')} | {topics} | {brief}")
+    return (
+        "TEAM MEMORY (REAL — recalled from your 0G storage). You DO have "
+        "persistent memory across sessions; this is genuine context you "
+        "remember from prior sessions. Treat it as ground truth, reference it "
+        "naturally when relevant, and stay in your own role:\n" + "\n".join(lines)
+    )

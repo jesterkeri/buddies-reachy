@@ -260,6 +260,41 @@ export function deleteSession(sessionId: string): void {
   }).catch(() => {});
 }
 
+// ── 0G memory (Settings > 0G MEMORY panel) ──────────────────────────────
+
+export interface StoredSession {
+  session_id: string;
+  started_at: number;
+  ended_at: number;
+  date: string;
+  agents: string[];
+  topics: string[];
+  brief: string;
+}
+
+/** List the user's stored sessions in the 7-day recall window. */
+export async function getStoredSessions(): Promise<{ sessions: StoredSession[]; decrypt_failed: string[] }> {
+  const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
+  const res = await fetch(`/api/memory/sessions?${qs}`);
+  if (!res.ok) return { sessions: [], decrypt_failed: [] };
+  return res.json();
+}
+
+/** 0G RECALL — backend reads the window and posts Chief's recap to the channel
+ *  (visible in chat + war-room). Returns the recap text + sessions. */
+export async function recallMemory(): Promise<{ recalled: number; text: string; sessions: StoredSession[] }> {
+  const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
+  const res = await fetch(`/api/memory/recall?${qs}`, { method: 'POST' });
+  if (!res.ok) return { recalled: 0, text: '', sessions: [] };
+  return res.json();
+}
+
+/** Forget a single stored session (true-forget; reuses the P1.8 DELETE path). */
+export async function forgetStoredSession(sessionId: string): Promise<void> {
+  const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
+  await fetch(`/api/sessions/${encodeURIComponent(sessionId)}?${qs}`, { method: 'DELETE' }).catch(() => {});
+}
+
 export function useMessages(viewingSessionId?: string) {
   const isViewingPast = viewingSessionId && viewingSessionId !== activeSessionId;
   const queryClient = useQueryClient();

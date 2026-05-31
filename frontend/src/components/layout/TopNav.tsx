@@ -13,9 +13,11 @@ const tabs: { id: TabId; label: string; enabled: boolean }[] = [
   { id: 'tasks', label: 'MISSIONS', enabled: true },
   { id: 'activity', label: 'INTEL', enabled: true },
   { id: 'receipts', label: '0G LEDGER', enabled: true },
+  { id: 'settings', label: 'SETTINGS', enabled: true },
   // GIT SESSION (repo viewer, not wired to agent context) and CONNECT (provider
-  // config; we're all-0G, no BYO key) are hidden for the demo to avoid exposing
-  // unwired surfaces. START/END session controls remain in the header.
+  // config; we're all-0G, no BYO key) stay hidden to avoid exposing unwired
+  // surfaces. SETTINGS now hosts the 0G MEMORY panel (recall + forget).
+  // START/END session controls remain in the header.
 ];
 
 function formatTimer(seconds: number): string {
