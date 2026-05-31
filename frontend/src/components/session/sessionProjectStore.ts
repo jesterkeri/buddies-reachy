@@ -141,6 +141,31 @@ export function getProjectState(): ProjectSessionState {
   return state;
 }
 
+/** Compact, PAT-free snapshot of the connected repo for injection into Radar/
+ *  Hawk chat prompts (backend gates which agents actually receive it). Built
+ *  from already-fetched data — the token never leaves the browser. '' if no
+ *  repo is connected. */
+export function buildRepoContext(): string {
+  const s = state;
+  if (!s.repoConnected || !s.repoInfo) return '';
+  const branch = s.activeBranch || s.repoInfo.defaultBranch;
+  const files = s.fileTree.slice(0, 40).map((f) => (f.type === 'dir' ? `${f.name}/` : f.name)).join(', ');
+  const issues = s.issues.slice(0, 8).map((i) => `#${i.number} ${i.title}`).join('; ');
+  const prs = s.pullRequests.slice(0, 8).map((p) => `#${p.number} ${p.title} [${p.draft ? 'draft' : p.state}]`).join('; ');
+  const branches = s.branches.slice(0, 12).map((b) => b.name).join(', ');
+  const readme = (s.readme || '').slice(0, 1500);
+  return [
+    `Repo: ${s.repoInfo.fullName}${s.repoInfo.isPrivate ? ' (private)' : ''}`,
+    s.repoInfo.description ? `Description: ${s.repoInfo.description}` : '',
+    `Language: ${s.repoInfo.language} | Stars: ${s.repoInfo.stars} | Active branch: ${branch}`,
+    branches ? `Branches: ${branches}` : '',
+    `Top-level files: ${files || '(none listed)'}`,
+    `Open issues: ${issues || 'none'}`,
+    `Pull requests: ${prs || 'none'}`,
+    readme ? `README (excerpt):\n${readme}` : '',
+  ].filter(Boolean).join('\n');
+}
+
 export function subscribe(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);

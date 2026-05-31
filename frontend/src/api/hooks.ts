@@ -17,6 +17,7 @@ import {
   getReceipts,
 } from './client';
 import { getUserEntityId, getAgentColor, type AgentInfo, type ChatMessage, type AgentState } from '../types';
+import { buildRepoContext } from '../components/session/sessionProjectStore';
 import { registerSessionLifecycle, getSessionState } from '../components/session/sessionStore';
 
 /** Shared query key for autonomous messages — one polling owner, multiple readers. */
@@ -458,6 +459,10 @@ export function useSendMessage() {
       // Show typing indicator
       setTypingAgent(targetAgent.name);
 
+      // Connected-repo context (PAT-free). Always forwarded; the backend injects
+      // it only for the code-facing agents (Radar/Hawk).
+      const repoContext = buildRepoContext();
+
       try {
         // Get or create session for this agent
         let sessionId = await getOrCreateSession(targetAgent.id);
@@ -468,12 +473,12 @@ export function useSendMessage() {
         // with a fresh session.
         let data;
         try {
-          data = await sendMessage(sessionId, content);
+          data = await sendMessage(sessionId, content, repoContext);
         } catch (sendErr: any) {
           if (isStaleSessionError(sendErr)) {
             sessionId = await getOrCreateSession(targetAgent.id, true);
             if (!sessionId) throw sendErr;
-            data = await sendMessage(sessionId, content);
+            data = await sendMessage(sessionId, content, repoContext);
           } else {
             throw sendErr;
           }

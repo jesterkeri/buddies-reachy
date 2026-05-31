@@ -53,6 +53,12 @@ SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, message
 # the lifecycle event. Holds the per-session msg/channel buffers that will feed
 # the END summarizer (P1.6). Cleared on END once the memory write enqueues.
 ACTIVE_SESSIONS: dict[str, dict] = {}   # session_id -> {user_id, started_at, ended_at, channel_msgs, chat_msgs}
+
+# Which agents may read a connected GitHub repo: the two code-facing roles only
+# (Hawk = review/security, Radar = deps/docs/CVEs). Chief is intentionally NOT
+# here — he relays repo findings from Hawk/Radar rather than reading the repo
+# directly. Bounty Hunter + Buddy are off-role (prompt bloat, wrong answers).
+REPO_ACCESS_AGENTS = {"Radar", "Hawk"}
 AGENT_STATE: dict[str, dict] = {        # /api/buddies/states
     name: {"agentName": name, "status": "idle", "lastUpdated": int(time.time() * 1000)}
     for name in AGENT_NAMES
@@ -110,6 +116,9 @@ async def create_session(req: Request):
 async def send_message(sid: str, req: Request):
     body = await req.json()
     content = (body.get("content") or "").strip()
+    # Compact metadata of the connected GitHub repo (no PAT — built client-side
+    # from already-fetched data). Injected only for REPO_ACCESS_AGENTS below.
+    repo_context = (body.get("repo_context") or "").strip()
     session = SESSIONS.get(sid)
     if session is None:
         # 404 with an "error" body so the frontend's isStaleSessionError() fires
@@ -153,6 +162,23 @@ async def send_message(sid: str, req: Request):
         mem_ctx = (ACTIVE_SESSIONS.get(sid) or {}).get("memory_context") or ""
         if mem_ctx:
             augmented = f"{mem_ctx}\n\n---\n\n{augmented}"
+
+        # Connected-repo context — ONLY the two code-facing agents get it. Framed
+        # as a backend-injected live-data block so TOOL_HONESTY treats it as
+        # ground truth (the user really connected this repo).
+        if target in REPO_ACCESS_AGENTS and repo_context:
+            augmented = (
+                "Connected GitHub repository (REAL data, fetched just now from "
+                "the repo the user connected — you have read access to it). Treat "
+                "this as ground truth: cite file names, issue/PR numbers, and "
+                "branches exactly. You only have what's listed here (top-level "
+                "files, README excerpt, open issues, recent PRs); to inspect a "
+                "specific file's contents, ask the user to open it in the GITHUB "
+                "tab and paste it.\n\n"
+                f"{repo_context}\n\n---\n\n{augmented}"
+            )
+            channel.publish(target, "Team",
+                            f"Reading the connected repo to answer that.")
 
         specialist_text, latency = await timed_chat(
             cfg, augmented, system=SYSTEM_PROMPTS[target])

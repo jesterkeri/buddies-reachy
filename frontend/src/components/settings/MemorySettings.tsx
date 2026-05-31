@@ -37,8 +37,7 @@ export default function MemorySettings() {
   };
 
   return (
-    <div className="p-6 pb-3">
-        <div style={{ maxWidth: 880, margin: '0 auto' }} className="space-y-4">
+        <div className="space-y-4">
 
           {/* Header */}
           <div className="panel p-3 border-2 border-[--color-ink] flex items-center justify-between" style={{ backgroundColor: '#2BB6B3' }}>
@@ -132,6 +131,5 @@ export default function MemorySettings() {
             Forget = true delete. The note is removed from 0G storage and the team stops recalling it. This cannot be undone.
           </p>
         </div>
-    </div>
   );
 }

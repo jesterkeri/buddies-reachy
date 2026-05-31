@@ -10,10 +10,14 @@ import {
   fetchFileContent,
   type FileEntry,
 } from './sessionProjectStore';
-import { AGENT_NAMES, getAgentColor } from '../../types';
+import { getAgentColor } from '../../types';
 
-// Per-agent access level (stored in component state, not persisted yet)
-type AccessLevel = 'read' | 'write';
+// The agents that receive connected-repo context in chat (must match the
+// backend's REPO_ACCESS_AGENTS gate in api.py).
+const REPO_AGENTS: { name: string; role: string }[] = [
+  { name: 'Hawk', role: 'Code review / security' },
+  { name: 'Radar', role: 'Deps / docs / CVEs' },
+];
 
 function timeAgo(dateStr: string): string {
   const diff = Date.now() - new Date(dateStr).getTime();
@@ -28,19 +32,15 @@ function timeAgo(dateStr: string): string {
 export default function SessionPage() {
   const session = useProjectSession();
   const [showToken, setShowToken] = useState(false);
-  const [agentAccess, setAgentAccess] = useState<Record<string, AccessLevel>>(
-    Object.fromEntries(AGENT_NAMES.map((n) => [n, 'read' as AccessLevel]))
-  );
 
   return (
-    <div className="p-6 pt-0">
-        <div className="max-w-4xl mx-auto space-y-4">
+        <div className="space-y-4">
 
           {/* Header */}
           <div className="panel p-3 border-2 border-[--color-ink]" style={{ backgroundColor: '#2BB6B3' }}>
             <p className="font-display text-lg text-[--color-ink]">PROJECT SESSION</p>
             <p className="text-[10px] font-mono text-[--color-ink]/60 mt-0.5">
-              Connect a GitHub repo — all agents get read-only access
+              Connect a GitHub repo — Hawk &amp; Radar get read-only access
             </p>
           </div>
 
@@ -82,8 +82,8 @@ export default function SessionPage() {
                   <ol className="space-y-2 text-sm font-mono text-white/70 list-decimal pl-4">
                     <li>Create a <strong style={{ color: '#F9D616' }}>Personal Access Token</strong> on GitHub with <code className="px-1 py-0.5 bg-white/10 text-xs">repo</code> scope</li>
                     <li>Paste your token and repository URL below</li>
-                    <li>Click <strong style={{ color: '#1f6feb' }}>Connect Repo</strong> — all 5 agents get read-only access</li>
-                    <li>Agents can now see your README, issues, PRs, and file structure</li>
+                    <li>Click <strong style={{ color: '#1f6feb' }}>Connect Repo</strong> — Hawk &amp; Radar get read-only access</li>
+                    <li>Hawk &amp; Radar can now see your README, issues, PRs, and file structure</li>
                   </ol>
                   <details className="mt-3" open>
                     <summary className="text-xs font-mono cursor-pointer hover:text-white/70" style={{ color: '#1f6feb' }}>
@@ -295,66 +295,44 @@ export default function SessionPage() {
                 </div>
               )}
 
-              {/* Agent Access */}
+              {/* Agent Access — only the two code-facing agents read the repo */}
               <div className="border-2 border-[--color-ink] shadow-[3px_3px_0px_var(--color-ink)] overflow-hidden" style={{ backgroundColor: '#1a1d27' }}>
                 <div className="px-4 py-2 border-b-2 border-[--color-ink]" style={{ backgroundColor: '#0a0a0a' }}>
                   <span className="font-display text-sm" style={{ color: '#F9D616' }}>AGENT ACCESS</span>
                   <span className="text-[9px] font-mono text-white/30 ml-2">read-only</span>
                 </div>
                 <div className="p-3 space-y-2">
-                  {AGENT_NAMES.map((name) => {
-                    const access = agentAccess[name] || 'read';
-                    return (
-                      <div
-                        key={name}
-                        className="flex items-center justify-between px-3 py-2 border-2 border-[--color-ink]"
-                        style={{ borderLeftWidth: '4px', borderLeftColor: getAgentColor(name) }}
-                      >
-                        <div className="flex items-center gap-2">
-                          <div
-                            className="w-7 h-7 border-2 border-[--color-ink] flex items-center justify-center text-[10px] font-display"
-                            style={{ backgroundColor: getAgentColor(name), color: '#0a0a0a' }}
-                          >
-                            {name[0]}
-                          </div>
-                          <span className="text-xs font-display text-white tracking-wider">{name.toUpperCase()}</span>
+                  {REPO_AGENTS.map(({ name, role }) => (
+                    <div
+                      key={name}
+                      className="flex items-center justify-between px-3 py-2 border-2 border-[--color-ink]"
+                      style={{ borderLeftWidth: '4px', borderLeftColor: getAgentColor(name) }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <div
+                          className="w-7 h-7 border-2 border-[--color-ink] flex items-center justify-center text-[10px] font-display"
+                          style={{ backgroundColor: getAgentColor(name), color: '#0a0a0a' }}
+                        >
+                          {name[0]}
                         </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            onClick={() => setAgentAccess({ ...agentAccess, [name]: 'read' })}
-                            className="text-[10px] font-mono font-bold px-2 py-0.5 border-2 transition-all"
-                            style={{
-                              borderColor: access === 'read' ? '#22c55e' : 'rgba(255,255,255,0.15)',
-                              color: access === 'read' ? '#0a0a0a' : 'rgba(255,255,255,0.4)',
-                              backgroundColor: access === 'read' ? '#22c55e' : 'transparent',
-                            }}
-                          >
-                            READ
-                          </button>
-                          <button
-                            onClick={() => setAgentAccess({ ...agentAccess, [name]: 'write' })}
-                            className="text-[10px] font-mono font-bold px-2 py-0.5 border-2 transition-all"
-                            style={{
-                              borderColor: access === 'write' ? '#F9D616' : 'rgba(255,255,255,0.15)',
-                              color: access === 'write' ? '#0a0a0a' : 'rgba(255,255,255,0.4)',
-                              backgroundColor: access === 'write' ? '#F9D616' : 'transparent',
-                            }}
-                          >
-                            WRITE
-                          </button>
+                        <div>
+                          <span className="text-xs font-display text-white tracking-wider">{name.toUpperCase()}</span>
+                          <p className="text-[8px] font-mono text-white/30">{role}</p>
                         </div>
                       </div>
-                    );
-                  })}
+                      <span className="text-[9px] font-mono font-bold px-2 py-0.5 border-2 border-[--color-ink]" style={{ backgroundColor: '#22c55e', color: '#0a0a0a' }}>
+                        READ
+                      </span>
+                    </div>
+                  ))}
                   <p className="text-[10px] font-mono text-white/30 mt-1">
-                    Write access allows agents to create issues, PRs, and commit changes when you explicitly ask them to.
+                    Only the code-facing agents read your repo. Chief relays their findings; Bounty Hunter and Buddy don&apos;t get repo access.
                   </p>
                 </div>
               </div>
             </>
           )}
         </div>
-    </div>
   );
 }
 

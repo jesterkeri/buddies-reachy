@@ -90,11 +90,13 @@ export async function createAgentSession(agentId: string, userId: string): Promi
   });
 }
 
-export async function sendMessage(sessionId: string, content: string): Promise<any> {
+export async function sendMessage(sessionId: string, content: string, repoContext?: string): Promise<any> {
   // HTTP transport: blocks until agent responds, returns response inline.
+  // repoContext (when a GitHub repo is connected) is forwarded for the backend
+  // to inject — gated server-side to the code-facing agents only.
   return api<any>(`/api/messaging/sessions/${sessionId}/messages`, {
     method: 'POST',
-    body: JSON.stringify({ content, transport: 'http' }),
+    body: JSON.stringify({ content, transport: 'http', repo_context: repoContext || '' }),
   });
 }
 
