@@ -37,8 +37,7 @@ export default function MemorySettings() {
   };
 
   return (
-    <div className="h-full flex flex-col overflow-hidden">
-      <div className="flex-1 overflow-y-auto p-6">
+    <div className="p-6 pb-3">
         <div style={{ maxWidth: 880, margin: '0 auto' }} className="space-y-4">
 
           {/* Header */}
@@ -133,7 +132,6 @@ export default function MemorySettings() {
             Forget = true delete. The note is removed from 0G storage and the team stops recalling it. This cannot be undone.
           </p>
         </div>
-      </div>
     </div>
   );
 }
