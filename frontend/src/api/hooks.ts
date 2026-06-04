@@ -17,7 +17,7 @@ import {
   getReceipts,
 } from './client';
 import { getUserEntityId, getAgentColor, type AgentInfo, type ChatMessage, type AgentState } from '../types';
-import { buildRepoContext } from '../components/session/sessionProjectStore';
+import { buildRepoContext, buildPinnedFiles, buildDiff } from '../components/session/sessionProjectStore';
 import { registerSessionLifecycle, getSessionState } from '../components/session/sessionStore';
 
 /** Shared query key for autonomous messages — one polling owner, multiple readers. */
@@ -462,6 +462,11 @@ export function useSendMessage() {
       // Connected-repo context (PAT-free). Always forwarded; the backend injects
       // it only for the code-facing agents (Radar/Hawk).
       const repoContext = buildRepoContext();
+      // P2.1: pinned file bodies + active diff (branch compare or selected PR).
+      // Same Hawk/Radar gate, same UNTRUSTED fence treatment server-side. '' if
+      // nothing pinned / no diff available.
+      const repoFiles = buildPinnedFiles();
+      const repoDiff = buildDiff();
 
       try {
         // Get or create session for this agent
@@ -473,12 +478,12 @@ export function useSendMessage() {
         // with a fresh session.
         let data;
         try {
-          data = await sendMessage(sessionId, content, repoContext);
+          data = await sendMessage(sessionId, content, repoContext, repoFiles, repoDiff);
         } catch (sendErr: any) {
           if (isStaleSessionError(sendErr)) {
             sessionId = await getOrCreateSession(targetAgent.id, true);
             if (!sessionId) throw sendErr;
-            data = await sendMessage(sessionId, content, repoContext);
+            data = await sendMessage(sessionId, content, repoContext, repoFiles, repoDiff);
           } else {
             throw sendErr;
           }

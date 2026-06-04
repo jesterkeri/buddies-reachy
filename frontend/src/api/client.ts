@@ -90,13 +90,27 @@ export async function createAgentSession(agentId: string, userId: string): Promi
   });
 }
 
-export async function sendMessage(sessionId: string, content: string, repoContext?: string): Promise<any> {
+export async function sendMessage(
+  sessionId: string,
+  content: string,
+  repoContext?: string,
+  repoFiles?: string,
+  repoDiff?: string,
+): Promise<any> {
   // HTTP transport: blocks until agent responds, returns response inline.
-  // repoContext (when a GitHub repo is connected) is forwarded for the backend
-  // to inject — gated server-side to the code-facing agents only.
+  // repoContext (P1) = metadata snapshot; repoFiles (P2.1) = pinned file bodies;
+  // repoDiff (P2.1) = active branch-or-PR diff. All forwarded; the backend
+  // injects them only for code-facing agents (Hawk/Radar) inside their own
+  // UNTRUSTED_*_DATA fences and applies the fence-marker neutralizer.
   return api<any>(`/api/messaging/sessions/${sessionId}/messages`, {
     method: 'POST',
-    body: JSON.stringify({ content, transport: 'http', repo_context: repoContext || '' }),
+    body: JSON.stringify({
+      content,
+      transport: 'http',
+      repo_context: repoContext || '',
+      repo_files: repoFiles || '',
+      repo_diff: repoDiff || '',
+    }),
   });
 }
 

@@ -28,6 +28,11 @@ export interface GitHubPR {
   author: string;
   createdAt: string;
   draft: boolean;
+  // P2.1 r1 MINOR — surface fork status + head label so the user (and the
+  // injected diff preamble) reflects that an external-fork PR is not "the
+  // user's working changes."
+  isFork: boolean;
+  headLabel: string;  // e.g. "outsider:fix-thing" — owner:branch from GitHub
 }
 
 export interface FileEntry {
@@ -43,6 +48,39 @@ export interface Branch {
   isProtected: boolean;
 }
 
+// P2.1 — pinned file bodies + active diff (branch-or-PR) for Hawk + Radar
+// review use cases. The PAT stays browser-side; the backend only receives
+// pre-fetched, fence-guarded payloads (api.py REPO_ACCESS_AGENTS gate +
+// neutralize_fence_markers).
+
+export interface PinnedFile {
+  path: string;
+  content: string;
+  size: number;        // bytes of fetched content (after any cap)
+  branch: string;      // branch the file was pinned from
+  addedAt: number;     // ms epoch
+  truncated: boolean;  // true if we capped the body below the source size
+}
+
+/** Single-file diff record. status mirrors GitHub: added / modified / removed /
+ *  renamed. patch is the unified-diff text (may be omitted by GitHub for very
+ *  large files — handle as empty). */
+export interface DiffFile {
+  filename: string;
+  previousFilename?: string;
+  status: 'added' | 'modified' | 'removed' | 'renamed' | 'copied' | 'changed' | 'unchanged';
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string;
+}
+
+/** Where the diff is sourced from. branch = activeBranch vs defaultBranch
+ *  compare. pr = the explicit pull request files endpoint. */
+export type DiffSource =
+  | { type: 'branch' }
+  | { type: 'pr'; prNumber: number };
+
 export interface ProjectSessionState {
   githubToken: string;
   repoUrl: string;
@@ -56,6 +94,22 @@ export interface ProjectSessionState {
   activeBranch: string;
   loading: boolean;
   error: string;
+  // P2.1 additions ──────────────────────────────────────────────────────
+  pinnedFiles: PinnedFile[];
+  diffSource: DiffSource;
+  diffFiles: DiffFile[];
+  diffSummary: {
+    filesChanged: number;
+    additions: number;
+    deletions: number;
+    partial: boolean;        // P2.1 r1 MAJOR — true when GitHub truncated or paginator stopped
+    partialReason: string;   // human-readable: "GitHub 300-file cap" / "fetcher cap" / ''
+  } | null;
+  diffLoading: boolean;
+  diffError: string;
+  // The PR currently shown in the diff (cached so DiffSourcePanel can render
+  // author + fork status without re-querying pullRequests).
+  diffPrMeta: { number: number; author: string; isFork: boolean; headLabel: string; title: string } | null;
 }
 
 const STORAGE_KEY = 'buddies-project-session';
@@ -75,8 +129,30 @@ function defaultState(): ProjectSessionState {
     activeBranch: '',
     loading: false,
     error: '',
+    pinnedFiles: [],
+    diffSource: { type: 'branch' },
+    diffFiles: [],
+    diffSummary: null,
+    diffLoading: false,
+    diffError: '',
+    diffPrMeta: null,
   };
 }
+
+// P2.1 caps — generous enough for real review use, tight enough that a single
+// turn never blows the model context. Backend api.py caps each payload at
+// 24_000 chars server-side; these are the client-side budgets before joining.
+const MAX_PINNED_FILES = 10;
+const PER_FILE_CONTENT_CAP = 16_000;     // chars; ~3000 LOC of typical code
+const PINNED_OUTPUT_CAP = 22_000;        // chars; total buildPinnedFiles output
+const PER_DIFF_PATCH_CAP = 6_000;        // chars; per-file patch text
+const DIFF_OUTPUT_CAP = 22_000;          // chars; total buildDiff output
+// P2.1 r1 MAJOR — GitHub's /compare endpoint caps the `files` array at 300
+// with no `truncated` flag; we detect via length heuristic. PR files paginator
+// stops at MAX_PR_FILE_PAGES so even a 1000-file PR stays bounded.
+const GITHUB_COMPARE_FILE_CAP = 300;
+const PR_FILES_PER_PAGE = 100;
+const MAX_PR_FILE_PAGES = 3;             // 300 files max — matches compare cap
 
 function loadState(): ProjectSessionState {
   try {
@@ -164,6 +240,306 @@ export function buildRepoContext(): string {
     `Pull requests: ${prs || 'none'}`,
     readme ? `README (excerpt):\n${readme}` : '',
   ].filter(Boolean).join('\n');
+}
+
+// ── P2.1 — pinned files (Hawk + Radar review surface) ────────────────────
+
+/** Pin a file from the connected repo. Fetches body via PAT (browser-only),
+ *  caps content at PER_FILE_CONTENT_CAP, and stores branch + truncation info.
+ *  No-ops if path is already pinned (refresh = unpin + pin). */
+export async function pinFile(path: string): Promise<void> {
+  if (!state.repoConnected || !state.githubToken) return;
+  if (state.pinnedFiles.find((f) => f.path === path)) return; // already pinned
+  if (state.pinnedFiles.length >= MAX_PINNED_FILES) {
+    state = { ...state, error: `Pin limit (${MAX_PINNED_FILES}) reached. Unpin one first.` };
+    notify();
+    return;
+  }
+  const branch = state.activeBranch || state.repoInfo?.defaultBranch || '';
+  const raw = await fetchFileContent(path);
+  if (!raw) {
+    state = { ...state, error: `Could not fetch ${path}.` };
+    notify();
+    return;
+  }
+  const truncated = raw.length > PER_FILE_CONTENT_CAP;
+  const content = truncated ? raw.slice(0, PER_FILE_CONTENT_CAP) : raw;
+  const entry: PinnedFile = {
+    path,
+    content,
+    size: content.length,
+    branch,
+    addedAt: Date.now(),
+    truncated,
+  };
+  state = { ...state, pinnedFiles: [...state.pinnedFiles, entry], error: '' };
+  notify();
+}
+
+export function unpinFile(path: string): void {
+  state = { ...state, pinnedFiles: state.pinnedFiles.filter((f) => f.path !== path) };
+  notify();
+}
+
+export function clearPinned(): void {
+  state = { ...state, pinnedFiles: [] };
+  notify();
+}
+
+/** Total bytes across all pinned files (for the UI badge). */
+export function pinnedTotalSize(): number {
+  return state.pinnedFiles.reduce((n, f) => n + f.size, 0);
+}
+
+/** Per-file separator used by both buildPinnedFiles and pinnedDispatchedCount.
+ *  Shared so the accounting can't drift when one side picks up a longer tag
+ *  (r2 MINOR — dispatched count was undercounting separator length when the
+ *  active branch differed from a pin's branch, leading to a "sent" badge that
+ *  overstated reality by one). */
+function _pinSeparator(f: PinnedFile, activeBranch: string): string {
+  const stale = f.branch && f.branch !== activeBranch
+    ? `, BRANCH-MISMATCH (pinned from ${f.branch}, active is ${activeBranch})`
+    : '';
+  return `\n\n--- ${f.path} (${f.size} bytes${f.truncated ? ', truncated' : ''}, branch: ${f.branch}${stale}) ---\n`;
+}
+
+/** Count how many pinned files actually survive the PINNED_OUTPUT_CAP budget.
+ *  UI uses this to show "sent N of M" — Codex r1 MINOR ("badge implies all
+ *  pinned files are in play" when in reality the tail may be dropped). */
+function pinnedDispatchedCount(): number {
+  const s = state;
+  if (!s.repoConnected || s.pinnedFiles.length === 0) return 0;
+  const branch = s.activeBranch || s.repoInfo?.defaultBranch || '';
+  const header = `${s.pinnedFiles.length} file(s) pinned (active branch: ${branch})`;
+  let usedChars = header.length;
+  let sent = 0;
+  for (const f of s.pinnedFiles) {
+    const sep = _pinSeparator(f, branch);
+    const remaining = PINNED_OUTPUT_CAP - usedChars - sep.length;
+    if (remaining <= 200) break;
+    const bodyLen = Math.min(f.content.length, remaining);
+    usedChars += sep.length + bodyLen;
+    sent += 1;
+  }
+  return sent;
+}
+
+/** Stats for the UI badge: how many pinned files exist, how many actually fit
+ *  this turn, total bytes, and any branch-mismatch count. */
+export function pinnedDispatchStats(): {
+  total: number;
+  sent: number;
+  totalBytes: number;
+  staleCount: number;
+} {
+  const s = state;
+  const total = s.pinnedFiles.length;
+  const totalBytes = s.pinnedFiles.reduce((n, f) => n + f.size, 0);
+  const sent = pinnedDispatchedCount();
+  const activeBranch = s.activeBranch || s.repoInfo?.defaultBranch || '';
+  const staleCount = s.pinnedFiles.filter((f) => f.branch && activeBranch && f.branch !== activeBranch).length;
+  return { total, sent, totalBytes, staleCount };
+}
+
+/** Compact serialization of pinned files for backend injection. PAT-free.
+ *  Hard-capped at PINNED_OUTPUT_CAP (final slice enforces the ceiling even if
+ *  separators+markers push the joined string over). Backend also caps at 24K
+ *  so a drift in cap values can never overflow the wire format. '' if nothing
+ *  pinned. */
+export function buildPinnedFiles(): string {
+  const s = state;
+  if (!s.repoConnected || s.pinnedFiles.length === 0) return '';
+  const branch = s.activeBranch || s.repoInfo?.defaultBranch || '';
+  const header = `${s.pinnedFiles.length} file(s) pinned (active branch: ${branch})`;
+  const blocks: string[] = [header];
+  let usedChars = header.length;
+  for (const f of s.pinnedFiles) {
+    const sep = _pinSeparator(f, branch);
+    const remaining = PINNED_OUTPUT_CAP - usedChars - sep.length;
+    if (remaining <= 200) {
+      blocks.push(`\n\n[...output cap reached; ${s.pinnedFiles.length - blocks.length + 1} pinned file(s) omitted from this turn]`);
+      break;
+    }
+    const body = f.content.length > remaining
+      ? f.content.slice(0, remaining) + '\n[...truncated to fit output cap]'
+      : f.content;
+    blocks.push(sep + body);
+    usedChars += sep.length + body.length;
+  }
+  // Final hard slice — the running accounting tracks pre-marker length, so
+  // appended truncation markers can push the joined string slightly past the
+  // budget. Snap to the true cap (Codex r1 MINOR — caps weren't actually hard).
+  return blocks.join('').slice(0, PINNED_OUTPUT_CAP);
+}
+
+// ── P2.1 — active diff (branch compare or PR files) ──────────────────────
+
+export function setDiffSource(source: DiffSource): void {
+  state = { ...state, diffSource: source, diffFiles: [], diffSummary: null, diffError: '' };
+  notify();
+  // Refresh in the background. Callers don't need to await.
+  void refreshDiff();
+}
+
+/** Fetch the active diff from GitHub. branch source compares activeBranch vs
+ *  defaultBranch via /compare; pr source paginates /pulls/<n>/files up to
+ *  MAX_PR_FILE_PAGES. Detects truncation in both modes (Codex r1 MAJOR) and
+ *  marks the summary partial so the UI can label the diff honestly. */
+export async function refreshDiff(): Promise<void> {
+  const parsed = parseRepo(state.repoUrl);
+  if (!parsed || !state.githubToken || !state.repoInfo) return;
+
+  // Capture before the in-flight state mutation un-narrows `state.repoInfo`.
+  const { owner, repo } = parsed;
+  const src = state.diffSource;
+  const defaultBranch = state.repoInfo.defaultBranch;
+  const activeBranch = state.activeBranch || defaultBranch;
+
+  state = { ...state, diffLoading: true, diffError: '' };
+  notify();
+
+  try {
+    let raw: any[] = [];
+    let partial = false;
+    let partialReason = '';
+    let prMeta: ProjectSessionState['diffPrMeta'] = null;
+
+    if (src.type === 'branch') {
+      if (activeBranch === defaultBranch) {
+        state = {
+          ...state,
+          diffFiles: [], diffSummary: null, diffLoading: false, diffPrMeta: null,
+        };
+        notify();
+        return;
+      }
+      const data = await ghFetch(
+        `/repos/${owner}/${repo}/compare/${encodeURIComponent(defaultBranch)}...${encodeURIComponent(activeBranch)}`,
+        state.githubToken,
+      );
+      raw = data?.files || [];
+      if (raw.length >= GITHUB_COMPARE_FILE_CAP) {
+        partial = true;
+        partialReason = `GitHub /compare returns at most ${GITHUB_COMPARE_FILE_CAP} files — additional changed files exist beyond what's shown here.`;
+      }
+    } else {
+      // Paginate PR files. GitHub returns up to PR_FILES_PER_PAGE per page; we
+      // stop at MAX_PR_FILE_PAGES even if more remain so a 10k-file PR can't
+      // brick the UI. The dropped pages get flagged as partial.
+      const pulled: any[] = [];
+      let page = 1;
+      let hitCap = false;
+      while (page <= MAX_PR_FILE_PAGES) {
+        const pageData = await ghFetch(
+          `/repos/${owner}/${repo}/pulls/${src.prNumber}/files?per_page=${PR_FILES_PER_PAGE}&page=${page}`,
+          state.githubToken,
+        );
+        const arr = Array.isArray(pageData) ? pageData : [];
+        pulled.push(...arr);
+        if (arr.length < PR_FILES_PER_PAGE) break;       // last page
+        if (page === MAX_PR_FILE_PAGES) hitCap = true;    // we may be cutting off
+        page++;
+      }
+      raw = pulled;
+      if (hitCap) {
+        partial = true;
+        partialReason = `Stopped at ${pulled.length} files (paginator cap = ${MAX_PR_FILE_PAGES * PR_FILES_PER_PAGE}). Additional files in this PR aren't loaded.`;
+      }
+
+      // Snapshot the PR's author + fork status (used by DiffSourcePanel and
+      // the injected diff preamble to flag external-fork PRs honestly).
+      const matchedPr = state.pullRequests.find((p) => p.number === src.prNumber);
+      if (matchedPr) {
+        prMeta = {
+          number: matchedPr.number,
+          author: matchedPr.author,
+          isFork: matchedPr.isFork,
+          headLabel: matchedPr.headLabel,
+          title: matchedPr.title,
+        };
+      }
+    }
+
+    const diffFiles: DiffFile[] = raw.map((f: any) => ({
+      filename: f.filename,
+      previousFilename: f.previous_filename,
+      status: (f.status as DiffFile['status']) || 'modified',
+      additions: f.additions || 0,
+      deletions: f.deletions || 0,
+      changes: f.changes || 0,
+      patch: typeof f.patch === 'string' ? f.patch : '',
+    }));
+
+    const summary = {
+      filesChanged: diffFiles.length,
+      additions: diffFiles.reduce((n, f) => n + f.additions, 0),
+      deletions: diffFiles.reduce((n, f) => n + f.deletions, 0),
+      partial,
+      partialReason,
+    };
+
+    state = {
+      ...state,
+      diffFiles, diffSummary: summary, diffLoading: false, diffPrMeta: prMeta,
+    };
+    notify();
+  } catch (err: any) {
+    state = {
+      ...state,
+      diffLoading: false,
+      diffFiles: [],
+      diffSummary: null,
+      diffPrMeta: null,
+      diffError: err?.message || 'Failed to fetch diff',
+    };
+    notify();
+  }
+}
+
+/** Compact serialization of the active diff for backend injection. PAT-free.
+ *  Hard-capped at DIFF_OUTPUT_CAP (final slice enforces). The header carries
+ *  partial-truncation info (GitHub /compare cap, paginator cap, fork status)
+ *  so the agent can honestly caveat "I'm seeing the first N files." '' when
+ *  there's no diff to show. */
+export function buildDiff(): string {
+  const s = state;
+  if (!s.repoConnected || s.diffFiles.length === 0 || !s.diffSummary) return '';
+  const src = s.diffSource;
+  const defaultBranch = s.repoInfo?.defaultBranch || '';
+  const activeBranch = s.activeBranch || defaultBranch;
+  let head: string;
+  if (src.type === 'pr') {
+    const meta = s.diffPrMeta;
+    const forkTag = meta?.isFork ? ` [EXTERNAL FORK PR from ${meta.headLabel}]` : '';
+    const authorTag = meta?.author ? `, by @${meta.author}` : '';
+    head = `Pull request #${src.prNumber}: ${meta?.title || ''}${authorTag}${forkTag}`;
+  } else {
+    head = `Branch compare: ${activeBranch} <- ${defaultBranch} (the user's local working branch vs the repo's default)`;
+  }
+  const partialTag = s.diffSummary.partial
+    ? ` — PARTIAL: ${s.diffSummary.partialReason}`
+    : '';
+  const subhead = `${s.diffSummary.filesChanged} file(s), +${s.diffSummary.additions} -${s.diffSummary.deletions}${partialTag}`;
+  const blocks: string[] = [`${head} (${subhead})`];
+  let usedChars = blocks[0].length;
+  for (const f of s.diffFiles) {
+    const rename = f.previousFilename && f.previousFilename !== f.filename
+      ? ` (was ${f.previousFilename})`
+      : '';
+    const sep = `\n\n--- ${f.filename}${rename} [${f.status}, +${f.additions} -${f.deletions}] ---\n`;
+    const remaining = DIFF_OUTPUT_CAP - usedChars - sep.length;
+    if (remaining <= 200) {
+      blocks.push(`\n\n[...output cap reached; ${s.diffFiles.length - blocks.length + 1} file(s) omitted from this turn]`);
+      break;
+    }
+    let patch = f.patch || '(no patch available — file binary, renamed-only, or too large for the GitHub API to inline)';
+    if (patch.length > PER_DIFF_PATCH_CAP) patch = patch.slice(0, PER_DIFF_PATCH_CAP) + '\n[...patch truncated]';
+    if (patch.length > remaining) patch = patch.slice(0, remaining) + '\n[...truncated to fit output cap]';
+    blocks.push(sep + patch);
+    usedChars += sep.length + patch.length;
+  }
+  // Final hard slice — see buildPinnedFiles().
+  return blocks.join('').slice(0, DIFF_OUTPUT_CAP);
 }
 
 export function subscribe(listener: Listener): () => void {
@@ -276,6 +652,18 @@ export async function connectRepo(): Promise<void> {
       author: p.user?.login || '',
       createdAt: p.created_at,
       draft: p.draft,
+      // r2 MINOR — conservative default: when head.repo is missing (deleted
+      // fork, archived, etc.) we CAN'T prove it's same-repo, so treat it as
+      // a fork. Only collapse to `false` when both head + base full_names are
+      // present AND identical.
+      isFork: (() => {
+        const head = p.head?.repo?.full_name;
+        const base = p.base?.repo?.full_name;
+        if (!base) return false;          // can't compare against anything
+        if (!head) return true;           // unknown head → assume external
+        return head !== base;
+      })(),
+      headLabel: p.head?.label || '',
     }));
 
     // Fetch file tree (root level)
@@ -322,6 +710,10 @@ export async function connectRepo(): Promise<void> {
 
     // Sync to backend config server
     syncToBackend();
+
+    // P2.1: warm the active diff so Hawk/Radar see it on the first chat send
+    // after connect. No-ops when activeBranch == defaultBranch.
+    void refreshDiff();
   } catch (err: any) {
     state = {
       ...state,
@@ -364,6 +756,11 @@ export async function switchBranch(branchName: string): Promise<void> {
 
     state = { ...state, fileTree, readme: readme.slice(0, 3000), loading: false };
     notify();
+
+    // P2.1: branch change invalidates the previous compare; refresh against
+    // the new active branch. PR-mode diff stays put (PRs aren't branch-bound
+    // from the user's perspective once they've selected one).
+    if (state.diffSource.type === 'branch') void refreshDiff();
   } catch {
     state = { ...state, loading: false, error: `Failed to load branch: ${branchName}` };
     notify();

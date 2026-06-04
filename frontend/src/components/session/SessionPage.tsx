@@ -8,7 +8,14 @@ import {
   switchBranch,
   fetchDirectory,
   fetchFileContent,
+  pinFile,
+  unpinFile,
+  clearPinned,
+  pinnedDispatchStats,
+  setDiffSource,
+  refreshDiff,
   type FileEntry,
+  type PinnedFile,
 } from './sessionProjectStore';
 import { getAgentColor } from '../../types';
 
@@ -83,7 +90,7 @@ export default function SessionPage() {
                     <li>Create a <strong style={{ color: '#F9D616' }}>Personal Access Token</strong> on GitHub with <code className="px-1 py-0.5 bg-white/10 text-xs">repo</code> scope</li>
                     <li>Paste your token and repository URL below</li>
                     <li>Click <strong style={{ color: '#1f6feb' }}>Connect Repo</strong> — Hawk &amp; Radar get read-only access</li>
-                    <li>Hawk &amp; Radar can now see your README, issues, PRs, and file structure</li>
+                    <li>Browse the file tree, pin files for Hawk &amp; Radar to review, and pick a diff source (branch or PR)</li>
                   </ol>
                   <details className="mt-3" open>
                     <summary className="text-xs font-mono cursor-pointer hover:text-white/70" style={{ color: '#1f6feb' }}>
@@ -210,6 +217,12 @@ export default function SessionPage() {
                 </div>
               )}
 
+              {/* P2.1 — Diff Source (Branch compare vs PR) */}
+              <DiffSourcePanel />
+
+              {/* P2.1 — Pinned files for Hawk + Radar */}
+              <PinnedFilesPanel />
+
               {/* File Tree */}
               {session.fileTree.length > 0 && (
                 <div className="border-2 border-[--color-ink] shadow-[3px_3px_0px_var(--color-ink)] overflow-hidden" style={{ backgroundColor: '#1a1d27' }}>
@@ -326,7 +339,8 @@ export default function SessionPage() {
                     </div>
                   ))}
                   <p className="text-[10px] font-mono text-white/30 mt-1">
-                    Only the code-facing agents read your repo. Chief relays their findings; Bounty Hunter and Buddy don&apos;t get repo access.
+                    Hawk &amp; Radar receive repo metadata on every chat send, plus any pinned file bodies and the active diff (branch or selected PR).
+                    Chief relays their findings; Bounty Hunter and Buddy don&apos;t get repo access.
                   </p>
                 </div>
               </div>
@@ -349,10 +363,14 @@ function FileTreeView({ entries, depth }: { entries: FileEntry[]; depth: number 
 }
 
 function FileTreeItem({ entry, depth }: { entry: FileEntry; depth: number }) {
+  const session = useProjectSession();
   const [expanded, setExpanded] = useState(false);
   const [children, setChildren] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [fileContent, setFileContent] = useState<string | null>(null);
+  const [pinning, setPinning] = useState(false);
+
+  const isPinned = entry.type === 'file' && session.pinnedFiles.some((f) => f.path === entry.path);
 
   const handleClick = async () => {
     if (entry.type === 'dir') {
@@ -381,6 +399,17 @@ function FileTreeItem({ entry, depth }: { entry: FileEntry; depth: number }) {
     }
   };
 
+  const handlePinClick = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (isPinned) {
+      unpinFile(entry.path);
+      return;
+    }
+    setPinning(true);
+    await pinFile(entry.path);
+    setPinning(false);
+  };
+
   const icon = entry.type === 'dir' ? (expanded ? '📂' : '📁') : '📄';
 
   return (
@@ -398,6 +427,25 @@ function FileTreeItem({ entry, depth }: { entry: FileEntry; depth: number }) {
             {entry.size > 1024 ? `${(entry.size / 1024).toFixed(1)}KB` : `${entry.size}B`}
           </span>
         )}
+        {entry.type === 'file' && (
+          <button
+            onClick={handlePinClick}
+            disabled={pinning || (!isPinned && (entry.size || 0) > 100000)}
+            className="text-[8px] font-display font-bold px-1.5 py-0.5 border-2 border-[--color-ink] transition-all disabled:opacity-30 disabled:cursor-not-allowed"
+            style={{
+              backgroundColor: isPinned ? '#F9D616' : 'transparent',
+              color: isPinned ? '#0a0a0a' : '#F9D616',
+              marginLeft: entry.size ? 0 : 'auto',
+            }}
+            title={
+              (entry.size || 0) > 100000
+                ? 'Too large to pin (>100KB)'
+                : isPinned ? 'Unpin from Hawk + Radar' : 'Pin for Hawk + Radar'
+            }
+          >
+            {pinning ? '...' : isPinned ? 'UNPIN' : 'PIN'}
+          </button>
+        )}
         {loading && <span className="text-[9px] font-mono text-white/30 ml-auto">loading...</span>}
       </div>
 
@@ -412,6 +460,246 @@ function FileTreeItem({ entry, depth }: { entry: FileEntry; depth: number }) {
           <pre className="text-[10px] font-mono text-white/50 whitespace-pre-wrap">{fileContent}</pre>
         </div>
       )}
+    </div>
+  );
+}
+
+// ── P2.1 — Pinned files panel ───────────────────────────────────────────
+
+function PinnedFilesPanel() {
+  const session = useProjectSession();
+  const stats = pinnedDispatchStats();
+  const sizeLabel = stats.totalBytes > 1024 ? `${(stats.totalBytes / 1024).toFixed(1)}KB` : `${stats.totalBytes}B`;
+  const activeBranch = session.activeBranch || session.repoInfo?.defaultBranch || '';
+  const isPrivate = !!session.repoInfo?.isPrivate;
+
+  return (
+    <div className="border-2 border-[--color-ink] shadow-[3px_3px_0px_var(--color-ink)] overflow-hidden" style={{ backgroundColor: '#1a1d27' }}>
+      <div className="px-4 py-2 border-b-2 border-[--color-ink] flex items-center justify-between" style={{ backgroundColor: '#0a0a0a' }}>
+        <div>
+          <span className="font-display text-sm" style={{ color: '#F9D616' }}>PINNED FOR HAWK + RADAR</span>
+          {stats.total > 0 && (
+            <span className="text-[9px] font-mono text-white/40 ml-2">
+              sent {stats.sent} of {stats.total} this turn — {sizeLabel}
+            </span>
+          )}
+        </div>
+        {stats.total > 0 && (
+          <button
+            onClick={clearPinned}
+            className="px-2 py-0.5 text-[9px] font-display uppercase border-2 border-[#E41937] hover:bg-[#E41937] hover:text-white transition-all"
+            style={{ color: '#E41937' }}
+          >
+            CLEAR
+          </button>
+        )}
+      </div>
+      <div className="p-3 space-y-2">
+        {/* P2.1 r1 MAJOR — pin-time warning: pinned bodies cross the backend +
+            inference boundary. Emphasized for private repos. */}
+        <div className="p-2 border-2 text-[10px] font-mono"
+             style={{ borderColor: isPrivate ? '#E41937' : '#F9D616',
+                      backgroundColor: isPrivate ? 'rgba(228,25,55,0.08)' : 'rgba(249,214,22,0.08)',
+                      color: isPrivate ? '#E41937' : '#F9D616' }}>
+          {isPrivate ? '⚠ PRIVATE REPO: ' : 'NOTE: '}
+          pinned file bodies and the selected diff are sent to Hawk &amp; Radar's model
+          context (0G inference) on every chat send.
+          {isPrivate && ' Only pin files you are willing to share with the model.'}
+        </div>
+
+        {stats.sent < stats.total && (
+          <p className="text-[10px] font-mono" style={{ color: '#E41937' }}>
+            ⚠ Output cap reached — only the first {stats.sent} of {stats.total} pinned file(s) fit this turn.
+            Later pins are omitted from Hawk &amp; Radar's context. Unpin some to make room.
+          </p>
+        )}
+
+        {stats.staleCount > 0 && (
+          <p className="text-[10px] font-mono" style={{ color: '#F9D616' }}>
+            ⚠ {stats.staleCount} pin(s) are from a different branch than the active branch
+            ({activeBranch}). Hawk &amp; Radar will see them tagged with the original branch.
+          </p>
+        )}
+
+        {stats.total === 0 ? (
+          <p className="text-[10px] font-mono text-white/30">
+            No files pinned. Click <span className="px-1 py-0.5 border border-[#F9D616]" style={{ color: '#F9D616' }}>PIN</span> next to any file in the tree below.
+          </p>
+        ) : (
+          <div className="space-y-1">
+            {session.pinnedFiles.map((f: PinnedFile, idx: number) => {
+              const dispatched = idx < stats.sent;
+              const stale = !!f.branch && !!activeBranch && f.branch !== activeBranch;
+              return (
+                <div key={f.path}
+                     className="flex items-center justify-between px-2 py-1 border transition-colors"
+                     style={{
+                       borderColor: !dispatched ? 'rgba(228,25,55,0.4)' : stale ? 'rgba(249,214,22,0.4)' : 'rgba(255,255,255,0.1)',
+                       opacity: dispatched ? 1 : 0.55,
+                     }}>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <div className="text-[11px] font-mono text-white/80 truncate">{f.path}</div>
+                      {!dispatched && (
+                        <span className="text-[7px] font-display font-bold px-1 py-0.5 border" style={{ borderColor: '#E41937', color: '#E41937' }}>OMITTED</span>
+                      )}
+                      {stale && (
+                        <span className="text-[7px] font-display font-bold px-1 py-0.5 border" style={{ borderColor: '#F9D616', color: '#F9D616' }}>STALE</span>
+                      )}
+                    </div>
+                    <div className="text-[8px] font-mono text-white/30">
+                      {f.size > 1024 ? `${(f.size / 1024).toFixed(1)}KB` : `${f.size}B`}
+                      {f.truncated ? ' · truncated' : ''}
+                      {' · branch: '}{f.branch || 'default'}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => unpinFile(f.path)}
+                    className="ml-2 px-1.5 py-0.5 text-[9px] font-display font-bold border-2 border-[#E41937] hover:bg-[#E41937] hover:text-white transition-all"
+                    style={{ color: '#E41937' }}
+                  >
+                    UNPIN
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── P2.1 — Diff source picker (branch compare vs PR) ────────────────────
+
+function DiffSourcePanel() {
+  const session = useProjectSession();
+  const defaultBranch = session.repoInfo?.defaultBranch || 'main';
+  const activeBranch = session.activeBranch || defaultBranch;
+  const isBranchMode = session.diffSource.type === 'branch';
+  const isPrMode = session.diffSource.type === 'pr';
+  const sameBranch = activeBranch === defaultBranch;
+
+  const openPrs = session.pullRequests.filter((p) => p.state === 'open');
+
+  const summary = session.diffSummary;
+  const summaryLabel = summary
+    ? `${summary.filesChanged} file(s), +${summary.additions} -${summary.deletions}`
+    : isBranchMode && sameBranch
+      ? `Same branch — pick a non-default branch above to see a diff`
+      : session.diffLoading
+        ? 'Loading...'
+        : 'No diff loaded';
+
+  return (
+    <div className="border-2 border-[--color-ink] shadow-[3px_3px_0px_var(--color-ink)] overflow-hidden" style={{ backgroundColor: '#1a1d27' }}>
+      <div className="px-4 py-2 border-b-2 border-[--color-ink] flex items-center justify-between" style={{ backgroundColor: '#0a0a0a' }}>
+        <div>
+          <span className="font-display text-sm" style={{ color: '#a855f7' }}>ACTIVE DIFF</span>
+          <span className="text-[9px] font-mono text-white/40 ml-2">{summaryLabel}</span>
+        </div>
+        <button
+          onClick={() => refreshDiff()}
+          disabled={session.diffLoading}
+          className="px-2 py-0.5 text-[9px] font-display uppercase border-2 border-white/30 text-white/60 hover:text-white hover:border-white transition-all disabled:opacity-30"
+        >
+          {session.diffLoading ? '...' : 'REFRESH'}
+        </button>
+      </div>
+      <div className="p-3 space-y-3">
+        {/* Mode toggle */}
+        <div className="flex gap-2">
+          <button
+            onClick={() => setDiffSource({ type: 'branch' })}
+            className="flex-1 px-3 py-1.5 text-[10px] font-display uppercase border-2 border-[--color-ink] transition-all"
+            style={{
+              backgroundColor: isBranchMode ? '#a855f7' : 'transparent',
+              color: isBranchMode ? '#0a0a0a' : '#a855f7',
+              boxShadow: isBranchMode ? '2px 2px 0px #0a0a0a' : 'none',
+            }}
+          >
+            BRANCH: {activeBranch} ← {defaultBranch}
+          </button>
+          <button
+            onClick={() => {
+              if (openPrs.length > 0) setDiffSource({ type: 'pr', prNumber: openPrs[0].number });
+            }}
+            disabled={openPrs.length === 0}
+            className="flex-1 px-3 py-1.5 text-[10px] font-display uppercase border-2 border-[--color-ink] transition-all disabled:opacity-30 disabled:cursor-not-allowed"
+            style={{
+              backgroundColor: isPrMode ? '#a855f7' : 'transparent',
+              color: isPrMode ? '#0a0a0a' : '#a855f7',
+              boxShadow: isPrMode ? '2px 2px 0px #0a0a0a' : 'none',
+            }}
+          >
+            PULL REQUEST {openPrs.length === 0 ? '(none open)' : ''}
+          </button>
+        </div>
+
+        {/* PR picker — surfaces author + fork status so the user (and Hawk's
+            prompt) doesn't treat an external PR as "my own working changes."
+            Codex r1 MINOR. */}
+        {isPrMode && openPrs.length > 0 && (
+          <select
+            value={session.diffSource.type === 'pr' ? session.diffSource.prNumber : ''}
+            onChange={(e) => setDiffSource({ type: 'pr', prNumber: Number(e.target.value) })}
+            className="w-full px-2 py-1.5 text-[11px] font-mono bg-black/40 text-white border-2 border-white/20 focus:border-[#a855f7] focus:outline-none"
+          >
+            {openPrs.map((pr) => (
+              <option key={pr.number} value={pr.number}>
+                #{pr.number} — {pr.title} {pr.draft ? '(draft)' : ''} — @{pr.author}{pr.isFork ? ' [FORK]' : ''}
+              </option>
+            ))}
+          </select>
+        )}
+
+        {/* External-fork PR warning — high-signal because the diff content is
+            attacker-controllable in a way a same-repo branch isn't. */}
+        {isPrMode && session.diffPrMeta?.isFork && (
+          <div className="p-2 border-2 text-[10px] font-mono"
+               style={{ borderColor: '#E41937', backgroundColor: 'rgba(228,25,55,0.08)', color: '#E41937' }}>
+            ⚠ EXTERNAL FORK PR from {session.diffPrMeta.headLabel} by @{session.diffPrMeta.author}.
+            This is someone else's code, not your working changes. The fenced diff is
+            already treated as untrusted DATA, but mentally weight the source accordingly.
+          </div>
+        )}
+
+        {/* Partial-diff warning — GitHub /compare cap or paginator cap. */}
+        {session.diffSummary?.partial && (
+          <p className="text-[10px] font-mono" style={{ color: '#F9D616' }}>
+            ⚠ Partial diff: {session.diffSummary.partialReason}
+          </p>
+        )}
+
+        {/* File list (preview, no patch shown here) */}
+        {session.diffFiles.length > 0 && (
+          <div className="border border-white/10 max-h-40 overflow-y-auto">
+            {session.diffFiles.map((f) => (
+              <div key={f.filename} className="px-2 py-1 border-b border-white/5 last:border-b-0 flex items-center justify-between">
+                <span className="text-[10px] font-mono text-white/70 truncate">{f.filename}</span>
+                <span className="text-[9px] font-mono ml-2 whitespace-nowrap">
+                  <span style={{ color: '#22c55e' }}>+{f.additions}</span>{' '}
+                  <span style={{ color: '#E41937' }}>-{f.deletions}</span>{' '}
+                  <span className="text-white/30">[{f.status}]</span>
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {session.diffError && (
+          <p className="text-[10px] font-mono" style={{ color: '#E41937' }}>{session.diffError}</p>
+        )}
+        {!session.diffError && session.diffFiles.length === 0 && !session.diffLoading && (
+          <p className="text-[10px] font-mono text-white/30">
+            {isBranchMode && sameBranch
+              ? `Pick a non-default branch in BRANCHES above to compare against ${defaultBranch}.`
+              : isPrMode && openPrs.length === 0
+                ? 'No open PRs in this repo.'
+                : 'No diff to show. Try REFRESH.'}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
