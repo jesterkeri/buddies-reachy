@@ -104,14 +104,26 @@ def _advisory_fingerprint(advisory_id: str, ecosystem: str, dep_name: str) -> st
     return hashlib.sha256(f"{advisory_id}|{identity}".encode()).hexdigest()[:32]
 
 
-def commit_locked(user_id: str, envelope: dict, commit_id: str) -> dict:
-    """Write under tech_profile._profile_lock and reconcile ambiguous PUT errors."""
-    current, prev_root = _read_with_meta(user_id)
-    if current.get("_read_error"):
-        raise RuntimeError(current["_read_error"])
-    if semantic_hash(current) == semantic_hash(envelope):
+def commit_locked(user_id: str, envelope: dict, commit_id: str, *,
+                  prev_root: str | None = None,
+                  prev_hash: str | None = None,
+                  prev_commit_id: str = "") -> dict:
+    """Write under tech_profile._profile_lock and reconcile ambiguous PUT errors.
+
+    Callers that have already read the envelope (e.g. _phase_b_sync) can pass
+    the pre-mutation `prev_root`, `prev_hash`, and `prev_commit_id` to skip an
+    extra sidecar GET (Claude r1 review M1).
+    """
+    if prev_hash is None or prev_root is None:
+        current, prev_root_read = _read_with_meta(user_id)
+        if current.get("_read_error"):
+            raise RuntimeError(current["_read_error"])
+        prev_hash = semantic_hash(current)
+        prev_root = prev_root_read
+        prev_commit_id = current.get("commit_id") or ""
+    if prev_hash == semantic_hash(envelope):
         return {"committed": False, "unchanged": True,
-                "commit_id": current.get("commit_id") or ""}
+                "commit_id": prev_commit_id or ""}
     candidate = dict(envelope)
     candidate.update({
         "schema_version": SCHEMA_VERSION,

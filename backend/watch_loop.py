@@ -234,6 +234,105 @@ def _merge_alert(existing: dict, candidate: dict) -> tuple[dict, bool, bool]:
     return merged, changed, reopened or escalated
 
 
+def _merge_existing_collisions(rows: dict) -> tuple[dict, list[dict]]:
+    """Pre-pass merge of pre-existing alias-collision components.
+
+    Codex r6 review M5 / Claude r1 review M2: when two existing alerts
+    independently exist for the same underlying advisory under different
+    ids (e.g. one stored under CVE-X, one under GHSA-X), merge them so a
+    subsequent candidate hitting either id doesn't orphan the other.
+    Winner per connected component is the oldest detected_at_ms (ties
+    broken by lexicographic fingerprint).
+    """
+    if not rows:
+        return rows, []
+    seen_id_to_fps: dict[str, list[str]] = {}
+    for fp, row in rows.items():
+        candidate_ids = {str(row.get("osv_primary_id") or "")}
+        candidate_ids.update(str(a) for a in (row.get("aliases") or []))
+        candidate_ids.update(str(r) for r in (row.get("redirected_from") or []))
+        candidate_ids.discard("")
+        for advisory_id in candidate_ids:
+            seen_id_to_fps.setdefault(advisory_id, []).append(fp)
+
+    parent: dict[str, str] = {fp: fp for fp in rows}
+
+    def find(fp: str) -> str:
+        root = fp
+        while parent[root] != root:
+            root = parent[root]
+        while parent[fp] != root:
+            parent[fp], fp = root, parent[fp]
+        return root
+
+    for fps in seen_id_to_fps.values():
+        first = fps[0]
+        for other in fps[1:]:
+            r1, r2 = find(first), find(other)
+            if r1 != r2:
+                parent[r1] = r2
+
+    components: dict[str, list[str]] = {}
+    for fp in rows:
+        components.setdefault(find(fp), []).append(fp)
+
+    merged: dict[str, dict] = {}
+    audit: list[dict] = []
+    for fps in components.values():
+        if len(fps) == 1:
+            merged[fps[0]] = rows[fps[0]]
+            continue
+        ordered = sorted(
+            (rows[fp] for fp in fps),
+            key=lambda r: (int(r.get("detected_at_ms") or 0),
+                           str(r.get("fingerprint") or "")))
+        winner = dict(ordered[0])
+        for loser in ordered[1:]:
+            by_version = {row.get("version"): dict(row)
+                          for row in winner.get("affected_instances") or []}
+            for instance in loser.get("affected_instances") or []:
+                key = instance.get("version")
+                prev = by_version.get(key)
+                if prev is None or int(instance.get("last_seen_ms") or 0) > int(
+                        prev.get("last_seen_ms") or 0):
+                    by_version[key] = instance
+            winner["affected_instances"] = list(by_version.values())
+            winner["aliases"] = sorted(
+                set((winner.get("aliases") or []) +
+                    (loser.get("aliases") or []) +
+                    [str(loser.get("osv_primary_id") or "")]) - {""})[:256]
+            winner["redirected_from"] = sorted(
+                set((winner.get("redirected_from") or []) +
+                    (loser.get("redirected_from") or []) +
+                    [str(loser.get("fingerprint") or "")]) - {""})
+            provenance = {str(r.get("osv_primary_id") or ""): dict(r)
+                          for r in winner.get("merge_provenance") or []
+                          if r.get("osv_primary_id")}
+            for r in loser.get("merge_provenance") or []:
+                advisory_id = str(r.get("osv_primary_id") or "")
+                if advisory_id and advisory_id not in provenance:
+                    provenance[advisory_id] = dict(r)
+            winner["merge_provenance"] = list(provenance.values())[-32:]
+            # User state: least-suppressed wins so the user isn't silently
+            # bound by a dismissed loser when a real alert resurfaces.
+            winner["acked"] = bool(winner.get("acked")) and bool(loser.get("acked"))
+            winner["dismissed"] = bool(winner.get("dismissed")) and bool(loser.get("dismissed"))
+            winner["severity"] = max(
+                (str(instance.get("severity_per_instance") or "unknown")
+                 for instance in winner["affected_instances"]),
+                key=lambda value: _SEVERITY_RANK.get(value, 0),
+                default=str(winner.get("severity") or "unknown"),
+            )
+            audit.append({
+                "kind": "ALERT_ALIAS_COLLISION_MERGED",
+                "fingerprint": winner["fingerprint"],
+                "merged_loser": loser.get("fingerprint"),
+                "ts": int(winner.get("updated_at_ms") or 0),
+            })
+        merged[winner["fingerprint"]] = winner
+    return merged, audit
+
+
 def _select_withdrawal_checks(envelope: dict, now_ms: int) -> list[dict]:
     active = [row for row in envelope.get("alerts") or []
               if row.get("status") == "active"]
@@ -288,9 +387,19 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
         if watch_subscriptions.identity_fingerprint(queries) != expected_identity_fp:
             return {"status": "consent_drift", "new_critical": 0, "audit_events": []}
 
-        envelope = alerts.read(user_id)
+        envelope, prev_root = alerts._read_with_meta(user_id)
+        if envelope.get("_read_error"):
+            return {"status": "failed", "new_critical": 0, "audit_events": [],
+                    "error": envelope["_read_error"]}
+        prev_hash = alerts.semantic_hash(envelope)
+        prev_commit_id = envelope.get("commit_id") or ""
         envelope, pruned = alerts.prune(envelope, at_ms=phase_a["fetched_at_ms"])
         rows = {row["fingerprint"]: row for row in envelope.get("alerts") or []}
+        # Claude r1 review M2: pre-merge any pre-existing alias-collision
+        # components BEFORE processing this scan's candidates so a candidate
+        # hitting the loser's id doesn't leave the winner orphaned.
+        rows, collision_events = _merge_existing_collisions(rows)
+        audit_events.extend(collision_events)
         pruned_set = set((envelope.get("pruned_fingerprints") or {}).keys())
         critical_to_surface: set[str] = set()
         for candidate in phase_a["candidates"]:
@@ -371,19 +480,25 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
             row = rows.get(fp)
             if not row:
                 continue
-            _withdrawal_check_log[fp] = phase_a["fetched_at_ms"]
+            fetched = phase_a["fetched_at_ms"]
+            # Claude r1 review C2: persist the check timestamp on the row so
+            # the rotating-cursor schedule survives restart. The in-process
+            # _withdrawal_check_log is a hot cache; the row field is the
+            # durable source of truth.
+            row["last_withdrawal_checked_at_ms"] = fetched
+            _withdrawal_check_log[fp] = fetched
             if result.get("status") == "SUCCESS":
                 prior_source = row.get("source_status")
                 row["source_status"] = "available"
                 if (result.get("vuln") or {}).get("withdrawn"):
                     row["status"] = "withdrawn"
-                    row["withdrawn_at_ms"] = phase_a["fetched_at_ms"]
+                    row["withdrawn_at_ms"] = fetched
                     audit_events.append({"kind": "ALERT_WITHDRAWN", "fingerprint": fp,
-                                         "ts": phase_a["fetched_at_ms"]})
+                                         "ts": fetched})
                 elif prior_source != "available":
                     audit_events.append({"kind": "ALERT_SOURCE_AVAILABLE",
                                          "fingerprint": fp,
-                                         "ts": phase_a["fetched_at_ms"]})
+                                         "ts": fetched})
             elif result.get("status") == "MISSING":
                 row["source_status"] = "missing"
             else:
@@ -392,14 +507,20 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
         envelope["alerts"] = [alerts._cap_alert(row) for row in rows.values()]
         envelope["incomplete_capacity_dropped_recent"] = 0
         try:
-            commit = alerts.commit_locked(user_id, envelope, f"scan-{scan_id}")
+            commit = alerts.commit_locked(
+                user_id, envelope, f"scan-{scan_id}",
+                prev_root=prev_root, prev_hash=prev_hash,
+                prev_commit_id=prev_commit_id)
         except ValueError:
             # Preserve all existing alerts. Drop only newly discovered rows until it fits.
             old_fps = {row["fingerprint"] for row in alerts.read(user_id).get("alerts") or []}
             envelope["alerts"] = [row for row in envelope["alerts"]
                                   if row["fingerprint"] in old_fps]
             envelope["incomplete_capacity_dropped_recent"] = len(rows) - len(envelope["alerts"])
-            commit = alerts.commit_locked(user_id, envelope, f"scan-{scan_id}-bounded")
+            commit = alerts.commit_locked(
+                user_id, envelope, f"scan-{scan_id}-bounded",
+                prev_root=prev_root, prev_hash=prev_hash,
+                prev_commit_id=prev_commit_id)
         stored_fps = {row["fingerprint"] for row in envelope["alerts"]}
         audit_events = [
             event for event in audit_events
@@ -458,17 +579,27 @@ async def run_scan(user_id: str, scan_id: str, frozen_queries: list[dict],
 
 
 async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> dict:
-    entry = await asyncio.to_thread(
-        watch_subscriptions.consume_preview, user_id, preview_token)
-    sub = await asyncio.to_thread(watch_subscriptions.read, user_id)
-    if not sub.get("opted_in"):
-        raise ScanConsentDrift("OSV watch is not opted in")
-    if sub.get("last_consented_fingerprint") != entry["identity_fingerprint"]:
-        raise ScanConsentDrift("dependency identities changed since consent")
+    # Claude r1 review C1: acquire the single-flight lease BEFORE consuming
+    # the preview token. Otherwise a double-click consumes the user's only
+    # token while a scan is already running, leaving them unable to retry
+    # without re-previewing.
     async with _in_flight_lock:
         if user_id in _in_flight_scans:
             raise ScanAlreadyRunning("a scan is already running for this user")
         _in_flight_scans.add(user_id)
+    try:
+        entry = await asyncio.to_thread(
+            watch_subscriptions.consume_preview, user_id, preview_token)
+        sub = await asyncio.to_thread(watch_subscriptions.read, user_id)
+        if not sub.get("opted_in"):
+            raise ScanConsentDrift("OSV watch is not opted in")
+        if sub.get("last_consented_fingerprint") != entry["identity_fingerprint"]:
+            raise ScanConsentDrift("dependency identities changed since consent")
+    except Exception:
+        # Release the lease so the user can retry without waiting for a TTL.
+        async with _in_flight_lock:
+            _in_flight_scans.discard(user_id)
+        raise
     scan_id = f"scan-{uuid.uuid4().hex[:16]}"
     scan_status.create(scan_id, user_id)
     task = asyncio.create_task(run_scan(
@@ -480,8 +611,16 @@ async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> 
 
 
 async def scheduled_loop(stop: asyncio.Event, resolve_model) -> None:
-    if os.environ.get("BUDDIES_AUTONOMOUS", "0") != "1":
+    # Claude r1 review M3: two-flag gating so a user can run the ambient
+    # war-room loop without paying outbound OSV cost / privacy surface.
+    if (os.environ.get("BUDDIES_AUTONOMOUS", "0") != "1"
+            or os.environ.get("BUDDIES_WATCH", "0") != "1"):
         return
+    # Claude r1 review M6: env-tunable cadence. Default 2h; lower for testing.
+    try:
+        interval = int(os.environ.get("BUDDIES_WATCH_INTERVAL_SEC", "7200"))
+    except ValueError:
+        interval = 7200
     while not stop.is_set():
         for user_id in await asyncio.to_thread(watch_subscriptions.opted_in_user_ids):
             if stop.is_set():
@@ -506,7 +645,7 @@ async def scheduled_loop(stop: asyncio.Event, resolve_model) -> None:
             except Exception:
                 pass
         try:
-            await asyncio.wait_for(stop.wait(), timeout=2 * 60 * 60)
+            await asyncio.wait_for(stop.wait(), timeout=interval)
         except asyncio.TimeoutError:
             pass
 
