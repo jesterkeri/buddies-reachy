@@ -1,8 +1,11 @@
 import asyncio
 
+import alerts
 import channel
+import watch_checkpoint
 import watch_loop
 import watch_subscriptions
+from _p23_test_helpers import install_storage
 
 
 def test_real_scan_publishes_count_only_critical(monkeypatch):
@@ -125,61 +128,84 @@ def test_manual_scan_releases_lease_on_consent_drift(monkeypatch):
     assert "alice" not in watch_loop._in_flight_scans
 
 
-def test_withdrawal_check_persists_timestamp_on_every_outcome():
-    """Claude r1 review C2 — last_withdrawal_checked_at_ms must land on the row.
+def test_withdrawal_check_persists_cursor_via_checkpoint_blob(monkeypatch):
+    """Codex r2 M3 + test promotion — exercise _phase_b_sync, then verify
+    the cursor blob is what survives restart (not the alerts blob).
 
-    Cursor scheduling must survive backend restart. The in-process
-    _withdrawal_check_log is a hot cache; the row field is the durable
-    source of truth.
+    Codex r2 flagged the r2 inline test as a behavioral spec rather than
+    an integration test. This drives the real loop through phase B and
+    inspects the committed checkpoint via the (mocked) storage layer.
     """
-    # Build a minimal phase_a payload covering all three outcomes.
-    rows = {
-        "fp_success": {"fingerprint": "fp_success", "status": "active",
-                       "source_status": "missing",
-                       "last_withdrawal_checked_at_ms": 0,
-                       "affected_instances": []},
-        "fp_missing": {"fingerprint": "fp_missing", "status": "active",
-                       "source_status": "available",
-                       "last_withdrawal_checked_at_ms": 0,
-                       "affected_instances": []},
-        "fp_incomplete": {"fingerprint": "fp_incomplete", "status": "active",
-                          "source_status": "available",
-                          "last_withdrawal_checked_at_ms": 0,
-                          "affected_instances": []},
-    }
-    withdrawals = {
-        "fp_success": {"status": "SUCCESS", "vuln": {}},
-        "fp_missing": {"status": "MISSING"},
-        "fp_incomplete": {"status": "TIMEOUT"},
-    }
-    fetched = 1_700_000_000_000
-    # Inline the withdrawal loop's effect on rows, mirroring _phase_b_sync.
-    for fp, result in withdrawals.items():
-        row = rows[fp]
-        row["last_withdrawal_checked_at_ms"] = fetched
-        watch_loop._withdrawal_check_log[fp] = fetched
-        if result.get("status") == "SUCCESS":
-            row["source_status"] = "available"
-        elif result.get("status") == "MISSING":
-            row["source_status"] = "missing"
-        else:
-            row["source_status"] = "check_incomplete"
-
-    for fp in rows:
-        assert rows[fp]["last_withdrawal_checked_at_ms"] == fetched
-
-    # Simulate restart: clear the in-memory cache; the row field must still
-    # be the source of truth so _select_withdrawal_checks can sort correctly.
+    fake = install_storage(monkeypatch)
     watch_loop._withdrawal_check_log.clear()
-    fresh_row = {"fingerprint": "fp_brandnew", "status": "active",
-                 "last_withdrawal_checked_at_ms": fetched + 1,
-                 "affected_instances": []}
-    envelope = {"alerts": list(rows.values()) + [fresh_row]}
-    selected = watch_loop._select_withdrawal_checks(envelope, fetched + 10)
-    # All four were active. Oldest-by-row-field should sort the three with the
-    # earlier timestamp before fp_brandnew.
-    early = [r for r in selected if r["fingerprint"] != "fp_brandnew"]
-    assert len(early) == 3 and selected[-1]["fingerprint"] == "fp_brandnew"
+
+    # _phase_b_sync gates on opted_in + matching consent fingerprint.
+    monkeypatch.setattr(watch_subscriptions, "is_denied", lambda uid: False)
+    monkeypatch.setattr(watch_subscriptions, "read",
+                        lambda uid: {"opted_in": True,
+                                     "last_consented_fingerprint": "fp",
+                                     "consented_private_deps": []})
+    monkeypatch.setattr(watch_subscriptions, "profile_queries",
+                        lambda profile: [])
+    monkeypatch.setattr(watch_subscriptions, "identity_fingerprint",
+                        lambda queries: "fp")
+    import tech_profile as tp
+    monkeypatch.setattr(tp, "read_profile", lambda uid: {})
+
+    # Two active alerts to be polled, one of which OSV reports as
+    # withdrawn. The checkpoint must contain timestamps for both.
+    # affected_instances must be non-empty; an empty list triggers the
+    # reconciliation auto-resolve path before the withdrawal loop runs.
+    instance = {"version": "1.0.0", "repo_full_names": ["o/r"],
+                "last_seen_ms": 1, "severity_per_instance": "high"}
+    existing_envelope = alerts._empty("alice")
+    existing_envelope["alerts"] = [
+        {"id": "fp_a", "fingerprint": "fp_a", "status": "active",
+         "source_status": "available", "severity": "high",
+         "ecosystem": "npm", "dep_name": "lodash",
+         "osv_primary_id": "GHSA-aaaa", "aliases": [],
+         "affected_instances": [dict(instance)], "redirected_from": [],
+         "merge_provenance": [], "evidence_revisions": [],
+         "raw_evidence": {}, "acked": False, "dismissed": False,
+         "detected_at_ms": 1, "updated_at_ms": 1},
+        {"id": "fp_b", "fingerprint": "fp_b", "status": "active",
+         "source_status": "available", "severity": "high",
+         "ecosystem": "npm", "dep_name": "axios",
+         "osv_primary_id": "GHSA-bbbb", "aliases": [],
+         "affected_instances": [dict(instance)], "redirected_from": [],
+         "merge_provenance": [], "evidence_revisions": [],
+         "raw_evidence": {}, "acked": False, "dismissed": False,
+         "detected_at_ms": 1, "updated_at_ms": 1},
+    ]
+    with __import__("tech_profile")._profile_lock:
+        alerts.commit_locked("alice", existing_envelope, "seed")
+
+    phase_a = {
+        "fetched_at_ms": 5_000,
+        "query_results": [],
+        "successful": set(),
+        "candidates": [],
+        "withdrawals": {
+            "fp_a": {"status": "MISSING"},
+            "fp_b": {"status": "SUCCESS", "vuln": {"withdrawn": "2026-01-01"}},
+        },
+        "checkpoint": {},
+    }
+
+    result = watch_loop._phase_b_sync("alice", "scanX", "fp", phase_a)
+    assert result["status"] == "completed"
+    assert watch_loop._withdrawal_check_log[("alice", "fp_a")] == 5_000
+    assert watch_loop._withdrawal_check_log[("alice", "fp_b")] == 5_000
+
+    # Simulate restart by clearing the in-process cache. The next
+    # phase A must rehydrate from the checkpoint blob written above
+    # so cursor scheduling still works.
+    watch_loop._withdrawal_check_log.clear()
+    reloaded = watch_checkpoint.read("alice")
+    # fp_b is now withdrawn so the checkpoint write only kept active
+    # fingerprints; fp_a must still be there.
+    assert reloaded.get("fp_a") == 5_000
+    assert "fp_b" not in reloaded
 
 
 def test_existing_alias_collision_merged_oldest_wins():
@@ -258,3 +284,247 @@ def test_scheduled_loop_requires_both_env_flags(monkeypatch):
 
     asyncio.run(scenario())
     assert started is False
+
+
+def test_collision_merge_scoped_to_same_dependency():
+    """Codex r2 C1 — different packages sharing a CVE id must NOT collapse."""
+    rows = {
+        "fp_lodash": {"fingerprint": "fp_lodash", "ecosystem": "npm",
+                      "dep_name": "lodash", "osv_primary_id": "CVE-SHARED",
+                      "aliases": [], "redirected_from": [],
+                      "affected_instances": [{"version": "1.0",
+                                              "severity_per_instance": "high"}],
+                      "merge_provenance": [], "evidence_revisions": [],
+                      "status": "active", "source_status": "available",
+                      "raw_evidence": {}, "severity": "high",
+                      "acked": False, "dismissed": False,
+                      "detected_at_ms": 1, "updated_at_ms": 1},
+        "fp_axios": {"fingerprint": "fp_axios", "ecosystem": "npm",
+                     "dep_name": "axios", "osv_primary_id": "CVE-SHARED",
+                     "aliases": [], "redirected_from": [],
+                     "affected_instances": [{"version": "2.0",
+                                             "severity_per_instance": "high"}],
+                     "merge_provenance": [], "evidence_revisions": [],
+                     "status": "active", "source_status": "available",
+                     "raw_evidence": {}, "severity": "high",
+                     "acked": False, "dismissed": False,
+                     "detected_at_ms": 2, "updated_at_ms": 2},
+    }
+    merged, audit = watch_loop._merge_existing_collisions(rows)
+    assert set(merged.keys()) == {"fp_lodash", "fp_axios"}
+    assert audit == []
+    # Neither should have absorbed the other's affected_instances.
+    assert merged["fp_lodash"]["affected_instances"][0]["version"] == "1.0"
+    assert merged["fp_axios"]["affected_instances"][0]["version"] == "2.0"
+
+
+def test_collision_merge_active_beats_withdrawn():
+    """Codex r2 C2 — winner selection must reconcile lifecycle status.
+
+    The oldest detected_at_ms WITHIN the active tier wins; a withdrawn
+    older row must NOT absorb an active alias and stay withdrawn.
+    """
+    rows = {
+        "fp_old_withdrawn": {
+            "fingerprint": "fp_old_withdrawn", "ecosystem": "npm",
+            "dep_name": "lodash", "osv_primary_id": "GHSA-X",
+            "aliases": [], "redirected_from": [],
+            "status": "withdrawn", "source_status": "available",
+            "withdrawn_at_ms": 50, "severity": "high",
+            "affected_instances": [], "merge_provenance": [],
+            "evidence_revisions": [], "raw_evidence": {},
+            "acked": False, "dismissed": False,
+            "detected_at_ms": 10, "updated_at_ms": 50,
+        },
+        "fp_new_active": {
+            "fingerprint": "fp_new_active", "ecosystem": "npm",
+            "dep_name": "lodash", "osv_primary_id": "CVE-X",
+            "aliases": ["GHSA-X"], "redirected_from": [],
+            "status": "active", "source_status": "available",
+            "severity": "critical",
+            "affected_instances": [{"version": "1.0",
+                                    "severity_per_instance": "critical"}],
+            "merge_provenance": [], "evidence_revisions": [],
+            "raw_evidence": {},
+            "acked": False, "dismissed": False,
+            "detected_at_ms": 100, "updated_at_ms": 100,
+        },
+    }
+    merged, audit = watch_loop._merge_existing_collisions(rows)
+    # The active alert must be the winner regardless of detected_at_ms.
+    assert "fp_new_active" in merged and "fp_old_withdrawn" not in merged
+    winner = merged["fp_new_active"]
+    assert winner["status"] == "active"
+    assert winner["severity"] == "critical"
+    assert any(e.get("kind") == "ALERT_ALIAS_COLLISION_MERGED" for e in audit)
+
+
+def test_collision_merge_unions_same_version_repos():
+    """Codex r2 M2 — same-version instances must UNION repo_full_names."""
+    rows = {
+        "fp_a": {"fingerprint": "fp_a", "ecosystem": "npm",
+                 "dep_name": "lodash", "osv_primary_id": "GHSA-X",
+                 "aliases": [], "redirected_from": [],
+                 "status": "active", "source_status": "available",
+                 "severity": "high",
+                 "affected_instances": [{"version": "1.0",
+                                         "repo_full_names": ["o/a"],
+                                         "severity_per_instance": "high",
+                                         "last_seen_ms": 10}],
+                 "merge_provenance": [], "evidence_revisions": [],
+                 "raw_evidence": {},
+                 "acked": False, "dismissed": False,
+                 "detected_at_ms": 1, "updated_at_ms": 1},
+        "fp_b": {"fingerprint": "fp_b", "ecosystem": "npm",
+                 "dep_name": "lodash", "osv_primary_id": "CVE-X",
+                 "aliases": ["GHSA-X"], "redirected_from": [],
+                 "status": "active", "source_status": "available",
+                 "severity": "high",
+                 "affected_instances": [{"version": "1.0",
+                                         "repo_full_names": ["o/b"],
+                                         "severity_per_instance": "high",
+                                         "last_seen_ms": 20}],
+                 "merge_provenance": [], "evidence_revisions": [],
+                 "raw_evidence": {},
+                 "acked": False, "dismissed": False,
+                 "detected_at_ms": 2, "updated_at_ms": 2},
+    }
+    merged, _ = watch_loop._merge_existing_collisions(rows)
+    winner = next(iter(merged.values()))
+    instance = winner["affected_instances"][0]
+    assert sorted(instance["repo_full_names"]) == ["o/a", "o/b"]
+    assert instance["last_seen_ms"] == 20  # newer wins
+
+
+def test_overflow_fallback_does_not_wipe_on_read_failure(monkeypatch):
+    """Codex r2 C3 — fallback uses original_fps from the pre-mutation read,
+    so a transient sidecar blip during the fallback's re-read can't drop
+    every existing alert."""
+    fake = install_storage(monkeypatch)
+    monkeypatch.setattr(watch_subscriptions, "is_denied", lambda uid: False)
+    monkeypatch.setattr(watch_subscriptions, "read",
+                        lambda uid: {"opted_in": True,
+                                     "last_consented_fingerprint": "fp",
+                                     "consented_private_deps": []})
+    monkeypatch.setattr(watch_subscriptions, "profile_queries",
+                        lambda profile: [])
+    monkeypatch.setattr(watch_subscriptions, "identity_fingerprint",
+                        lambda queries: "fp")
+    import tech_profile as tp
+    monkeypatch.setattr(tp, "read_profile", lambda uid: {})
+    existing = alerts._empty("alice")
+    existing["alerts"] = [{
+        "id": "fp_x", "fingerprint": "fp_x", "status": "active",
+        "ecosystem": "npm", "dep_name": "lodash",
+        "osv_primary_id": "GHSA-x", "aliases": [],
+        "affected_instances": [{"version": "1.0",
+                                "severity_per_instance": "high"}],
+        "redirected_from": [], "merge_provenance": [],
+        "evidence_revisions": [], "raw_evidence": {},
+        "severity": "high", "source_status": "available",
+        "acked": False, "dismissed": False,
+        "detected_at_ms": 1, "updated_at_ms": 1,
+    }]
+    with __import__("tech_profile")._profile_lock:
+        alerts.commit_locked("alice", existing, "seed")
+
+    # Force the first commit_locked call to raise ValueError (over capacity),
+    # then make a fresh alerts.read return empty (simulating a sidecar blip).
+    original_commit = alerts.commit_locked
+    calls = {"count": 0}
+
+    def faulty_commit(uid, env, cid, **kw):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise ValueError("over capacity (simulated)")
+        return original_commit(uid, env, cid, **kw)
+
+    monkeypatch.setattr(alerts, "commit_locked", faulty_commit)
+    # Make a re-read return empty to model the transient blip Codex flagged.
+    monkeypatch.setattr(alerts, "read",
+                        lambda uid: alerts._empty(uid))
+
+    phase_a = {
+        "fetched_at_ms": 5_000,
+        "query_results": [],
+        "successful": set(),
+        "candidates": [],
+        "withdrawals": {},
+        "checkpoint": {},
+    }
+    result = watch_loop._phase_b_sync("alice", "scanO", "fp", phase_a)
+    assert result["status"] == "completed"
+    # Restore alerts.read so we can verify the persisted state.
+    monkeypatch.setattr(alerts, "read", lambda uid: alerts._read_with_meta(uid)[0])
+    persisted = alerts.read("alice").get("alerts") or []
+    assert any(row["fingerprint"] == "fp_x" for row in persisted), \
+        "the pre-existing alert must survive the over-capacity fallback path"
+
+
+def test_withdrawal_check_log_is_per_user(monkeypatch):
+    """Codex r2 M5 — cache key must be (user_id, fingerprint) so common
+    advisories across users do not contaminate each other's cursor."""
+    watch_loop._withdrawal_check_log.clear()
+    watch_loop._withdrawal_check_log[("alice", "fp_shared")] = 100
+    watch_loop._withdrawal_check_log[("bob", "fp_shared")] = 200
+    assert watch_loop._withdrawal_check_log[("alice", "fp_shared")] == 100
+    assert watch_loop._withdrawal_check_log[("bob", "fp_shared")] == 200
+    # The same fingerprint must NOT be the bare key.
+    assert "fp_shared" not in watch_loop._withdrawal_check_log
+
+
+def test_manual_scan_setup_exception_releases_lease(monkeypatch):
+    """Codex r2 M1 — exceptions between lease-acquire and task-hand-off
+    must release the lease so the user isn't permanently stranded."""
+    monkeypatch.setattr(watch_subscriptions, "consume_preview",
+                        lambda uid, token: {"identity_fingerprint": "fp",
+                                            "queries": []})
+    monkeypatch.setattr(watch_subscriptions, "read",
+                        lambda uid: {"opted_in": True,
+                                     "last_consented_fingerprint": "fp"})
+
+    def boom(scan_id, user_id):
+        raise RuntimeError("scan_status.create failure simulated")
+
+    import scan_status as scan_status_module
+    monkeypatch.setattr(scan_status_module, "create", boom)
+
+    async def scenario():
+        try:
+            await watch_loop.start_manual_scan("alice", "T", lambda name: None)
+        except RuntimeError:
+            pass
+
+    asyncio.run(scenario())
+    assert "alice" not in watch_loop._in_flight_scans
+
+
+def test_watch_interval_clamps_positive_minimum(monkeypatch):
+    """Codex r2 M4 — non-positive values must not produce a tight loop."""
+    monkeypatch.setenv("BUDDIES_AUTONOMOUS", "1")
+    monkeypatch.setenv("BUDDIES_WATCH", "1")
+    monkeypatch.setenv("BUDDIES_WATCH_INTERVAL_SEC", "0")
+    monkeypatch.setattr(watch_subscriptions, "opted_in_user_ids", lambda: [])
+
+    waited_for: list[float] = []
+
+    async def fake_wait_for(awaitable, timeout):
+        waited_for.append(timeout)
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(watch_loop.asyncio, "wait_for", fake_wait_for)
+
+    async def scenario():
+        stop = asyncio.Event()
+
+        async def stopper():
+            await asyncio.sleep(0)
+            stop.set()
+
+        await asyncio.gather(
+            watch_loop.scheduled_loop(stop, lambda name: None),
+            stopper())
+
+    asyncio.run(scenario())
+    assert waited_for, "scheduled_loop should call wait_for at least once"
+    assert all(t >= watch_loop._MIN_WATCH_INTERVAL_SEC for t in waited_for)

@@ -14,6 +14,7 @@ import channel
 import scan_status
 import tech_profile
 import triggers
+import watch_checkpoint
 import watch_subscriptions
 from watch_sources import osv
 
@@ -21,9 +22,15 @@ _STRIPED_LOCKS = [asyncio.Lock() for _ in range(64)]
 _in_flight_lock = asyncio.Lock()
 _in_flight_scans: set[str] = set()
 _active_tasks: set[asyncio.Task] = set()
-_withdrawal_check_log: dict[str, int] = {}
+# Codex r2 M5 — keyed by (user_id, fingerprint) so common advisories across
+# users can't contaminate one another's withdrawal-poll cursor. The
+# operational checkpoint blob (watch_checkpoint.py) is the durable record;
+# this dict is a hot cache rebuilt from the blob each phase A.
+_withdrawal_check_log: dict[tuple[str, str], int] = {}
 
 _SEVERITY_RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+_STATUS_RANK = {"active": 0, "resolved": 1, "withdrawn": 2}
+_MIN_WATCH_INTERVAL_SEC = 60
 
 
 class ScanAlreadyRunning(Exception):
@@ -117,7 +124,7 @@ def _normalize_alert(vuln: dict, query: dict, fetched_at_ms: int) -> dict:
         "severity": severity,
         "detected_at_ms": fetched_at_ms,
         "updated_at_ms": fetched_at_ms,
-        "last_withdrawal_checked_at_ms": fetched_at_ms,
+        # Cursor tracked separately in watch_checkpoint blob (Codex r2 M3).
         "acked": False,
         "dismissed": False,
         "affected_instances": [{
@@ -237,110 +244,199 @@ def _merge_alert(existing: dict, candidate: dict) -> tuple[dict, bool, bool]:
 def _merge_existing_collisions(rows: dict) -> tuple[dict, list[dict]]:
     """Pre-pass merge of pre-existing alias-collision components.
 
-    Codex r6 review M5 / Claude r1 review M2: when two existing alerts
-    independently exist for the same underlying advisory under different
-    ids (e.g. one stored under CVE-X, one under GHSA-X), merge them so a
-    subsequent candidate hitting either id doesn't orphan the other.
-    Winner per connected component is the oldest detected_at_ms (ties
-    broken by lexicographic fingerprint).
+    Two existing alerts under different advisory ids (e.g. one stored as
+    GHSA-X, one as CVE-X) merge so a subsequent candidate hitting either id
+    doesn't orphan the other. Codex r1 review M2 introduced this; Codex r2
+    found three real bugs:
+      - C1: union-find keys must be SCOPED to (ecosystem, dep_name).
+        Otherwise different packages sharing a supply-chain CVE collapse.
+      - C2: winner must reconcile lifecycle status. Picking the oldest
+        detected_at_ms regardless of status can leave a withdrawn winner
+        absorbing an active alias.
+      - M2: status, source_status, raw_evidence, updated_at_ms, and
+        evidence_revisions must merge; same-version instances must union
+        repo_full_names rather than replace.
     """
     if not rows:
         return rows, []
-    seen_id_to_fps: dict[str, list[str]] = {}
+
+    # Group by (ecosystem, dep_name) FIRST; collisions only form within a
+    # group. Two lodash alerts can collide; a lodash alert and a different
+    # package's alert sharing a CVE id cannot.
+    by_dep: dict[tuple[str, str], dict] = {}
     for fp, row in rows.items():
-        candidate_ids = {str(row.get("osv_primary_id") or "")}
-        candidate_ids.update(str(a) for a in (row.get("aliases") or []))
-        candidate_ids.update(str(r) for r in (row.get("redirected_from") or []))
-        candidate_ids.discard("")
-        for advisory_id in candidate_ids:
-            seen_id_to_fps.setdefault(advisory_id, []).append(fp)
-
-    parent: dict[str, str] = {fp: fp for fp in rows}
-
-    def find(fp: str) -> str:
-        root = fp
-        while parent[root] != root:
-            root = parent[root]
-        while parent[fp] != root:
-            parent[fp], fp = root, parent[fp]
-        return root
-
-    for fps in seen_id_to_fps.values():
-        first = fps[0]
-        for other in fps[1:]:
-            r1, r2 = find(first), find(other)
-            if r1 != r2:
-                parent[r1] = r2
-
-    components: dict[str, list[str]] = {}
-    for fp in rows:
-        components.setdefault(find(fp), []).append(fp)
+        key = (str(row.get("ecosystem") or "").lower(),
+               str(row.get("dep_name") or ""))
+        by_dep.setdefault(key, {})[fp] = row
 
     merged: dict[str, dict] = {}
     audit: list[dict] = []
-    for fps in components.values():
-        if len(fps) == 1:
-            merged[fps[0]] = rows[fps[0]]
+    for group_rows in by_dep.values():
+        if len(group_rows) == 1:
+            fp = next(iter(group_rows))
+            merged[fp] = group_rows[fp]
             continue
-        ordered = sorted(
-            (rows[fp] for fp in fps),
-            key=lambda r: (int(r.get("detected_at_ms") or 0),
-                           str(r.get("fingerprint") or "")))
-        winner = dict(ordered[0])
-        for loser in ordered[1:]:
-            by_version = {row.get("version"): dict(row)
-                          for row in winner.get("affected_instances") or []}
-            for instance in loser.get("affected_instances") or []:
-                key = instance.get("version")
-                prev = by_version.get(key)
-                if prev is None or int(instance.get("last_seen_ms") or 0) > int(
-                        prev.get("last_seen_ms") or 0):
-                    by_version[key] = instance
-            winner["affected_instances"] = list(by_version.values())
-            winner["aliases"] = sorted(
-                set((winner.get("aliases") or []) +
-                    (loser.get("aliases") or []) +
-                    [str(loser.get("osv_primary_id") or "")]) - {""})[:256]
-            winner["redirected_from"] = sorted(
-                set((winner.get("redirected_from") or []) +
-                    (loser.get("redirected_from") or []) +
-                    [str(loser.get("fingerprint") or "")]) - {""})
-            provenance = {str(r.get("osv_primary_id") or ""): dict(r)
-                          for r in winner.get("merge_provenance") or []
-                          if r.get("osv_primary_id")}
-            for r in loser.get("merge_provenance") or []:
-                advisory_id = str(r.get("osv_primary_id") or "")
-                if advisory_id and advisory_id not in provenance:
-                    provenance[advisory_id] = dict(r)
-            winner["merge_provenance"] = list(provenance.values())[-32:]
-            # User state: least-suppressed wins so the user isn't silently
-            # bound by a dismissed loser when a real alert resurfaces.
-            winner["acked"] = bool(winner.get("acked")) and bool(loser.get("acked"))
-            winner["dismissed"] = bool(winner.get("dismissed")) and bool(loser.get("dismissed"))
-            winner["severity"] = max(
-                (str(instance.get("severity_per_instance") or "unknown")
-                 for instance in winner["affected_instances"]),
-                key=lambda value: _SEVERITY_RANK.get(value, 0),
-                default=str(winner.get("severity") or "unknown"),
-            )
-            audit.append({
-                "kind": "ALERT_ALIAS_COLLISION_MERGED",
-                "fingerprint": winner["fingerprint"],
-                "merged_loser": loser.get("fingerprint"),
-                "ts": int(winner.get("updated_at_ms") or 0),
-            })
-        merged[winner["fingerprint"]] = winner
+        seen_id_to_fps: dict[str, list[str]] = {}
+        for fp, row in group_rows.items():
+            candidate_ids = {str(row.get("osv_primary_id") or "")}
+            candidate_ids.update(str(a) for a in (row.get("aliases") or []))
+            candidate_ids.update(str(r) for r in (row.get("redirected_from") or []))
+            candidate_ids.discard("")
+            for advisory_id in candidate_ids:
+                seen_id_to_fps.setdefault(advisory_id, []).append(fp)
+
+        parent: dict[str, str] = {fp: fp for fp in group_rows}
+
+        def find(fp: str) -> str:
+            root = fp
+            while parent[root] != root:
+                root = parent[root]
+            while parent[fp] != root:
+                parent[fp], fp = root, parent[fp]
+            return root
+
+        for fps in seen_id_to_fps.values():
+            first = fps[0]
+            for other in fps[1:]:
+                r1, r2 = find(first), find(other)
+                if r1 != r2:
+                    parent[r1] = r2
+
+        components: dict[str, list[str]] = {}
+        for fp in group_rows:
+            components.setdefault(find(fp), []).append(fp)
+
+        for fps in components.values():
+            if len(fps) == 1:
+                merged[fps[0]] = group_rows[fps[0]]
+                continue
+            # Winner selection (Codex r2 C2): the least-terminal status
+            # wins so an active alert is never absorbed into a withdrawn
+            # one. Within a status tier, the oldest detected_at_ms wins;
+            # lex fingerprint breaks ties deterministically.
+            ordered = sorted(
+                (group_rows[fp] for fp in fps),
+                key=lambda r: (
+                    _STATUS_RANK.get(str(r.get("status") or "active"), 0),
+                    int(r.get("detected_at_ms") or 0),
+                    str(r.get("fingerprint") or "")))
+            winner = dict(ordered[0])
+            for loser in ordered[1:]:
+                winner = _merge_winner_with_loser(winner, loser)
+                audit.append({
+                    "kind": "ALERT_ALIAS_COLLISION_MERGED",
+                    "fingerprint": winner["fingerprint"],
+                    "merged_loser": loser.get("fingerprint"),
+                    "ts": int(winner.get("updated_at_ms") or 0),
+                })
+            merged[winner["fingerprint"]] = winner
     return merged, audit
 
 
-def _select_withdrawal_checks(envelope: dict, now_ms: int) -> list[dict]:
+def _merge_winner_with_loser(winner: dict, loser: dict) -> dict:
+    """Union the loser's fields into the winner, preserving the winner's
+    identity (fingerprint + osv_primary_id). Codex r2 M2 — reconcile
+    lifecycle + evidence so the merge doesn't silently lose state."""
+    # Same-version instances UNION their repo_full_names rather than
+    # replace (Codex r2 M2 last bullet).
+    by_version: dict[str, dict] = {}
+    for source in (winner.get("affected_instances") or []) + (
+            loser.get("affected_instances") or []):
+        version = source.get("version")
+        merged_instance = by_version.get(version)
+        if merged_instance is None:
+            by_version[version] = dict(source)
+            continue
+        merged_instance["repo_full_names"] = sorted(set(
+            (merged_instance.get("repo_full_names") or []) +
+            (source.get("repo_full_names") or [])))
+        merged_instance["last_seen_ms"] = max(
+            int(merged_instance.get("last_seen_ms") or 0),
+            int(source.get("last_seen_ms") or 0))
+        merged_instance["stale"] = bool(
+            merged_instance.get("stale")) and bool(source.get("stale"))
+        # Severity: keep the higher per-instance tier.
+        if _SEVERITY_RANK.get(str(source.get("severity_per_instance") or ""), -1) > \
+                _SEVERITY_RANK.get(str(merged_instance.get("severity_per_instance") or ""), -1):
+            merged_instance["severity_per_instance"] = source.get("severity_per_instance")
+    winner["affected_instances"] = list(by_version.values())
+    winner["aliases"] = sorted(
+        set((winner.get("aliases") or []) +
+            (loser.get("aliases") or []) +
+            [str(loser.get("osv_primary_id") or "")]) - {""})[:256]
+    winner["redirected_from"] = sorted(
+        set((winner.get("redirected_from") or []) +
+            (loser.get("redirected_from") or []) +
+            [str(loser.get("fingerprint") or "")]) - {""})[-32:]
+    provenance = {str(r.get("osv_primary_id") or ""): dict(r)
+                  for r in winner.get("merge_provenance") or []
+                  if r.get("osv_primary_id")}
+    for r in loser.get("merge_provenance") or []:
+        advisory_id = str(r.get("osv_primary_id") or "")
+        if advisory_id and advisory_id not in provenance:
+            provenance[advisory_id] = dict(r)
+    winner["merge_provenance"] = list(provenance.values())[-32:]
+    # User state: least-suppressed wins so the user isn't silently bound
+    # by a dismissed loser when a real alert resurfaces.
+    winner["acked"] = bool(winner.get("acked")) and bool(loser.get("acked"))
+    winner["dismissed"] = bool(winner.get("dismissed")) and bool(loser.get("dismissed"))
+    # Codex r2 M2 — reconcile lifecycle and evidence freshness.
+    # Status was already lowest-terminal by selection; defensive belt:
+    if (_STATUS_RANK.get(str(loser.get("status") or "active"), 0) <
+            _STATUS_RANK.get(str(winner.get("status") or "active"), 0)):
+        winner["status"] = loser["status"]
+    # source_status: prefer "available" over missing/check_incomplete.
+    statuses = {str(winner.get("source_status") or "available"),
+                str(loser.get("source_status") or "available")}
+    if "available" in statuses:
+        winner["source_status"] = "available"
+    elif "check_incomplete" in statuses:
+        winner["source_status"] = "check_incomplete"
+    else:
+        winner["source_status"] = "missing"
+    winner["updated_at_ms"] = max(int(winner.get("updated_at_ms") or 0),
+                                  int(loser.get("updated_at_ms") or 0))
+    # raw_evidence: keep whichever is more recent by updated_at_ms.
+    if int(loser.get("updated_at_ms") or 0) > int(winner.get("updated_at_ms") or 0):
+        winner["raw_evidence"] = loser.get("raw_evidence") or winner.get("raw_evidence")
+    # evidence_revisions: union, keep newest 8 by fetched_at_ms.
+    revisions = list(winner.get("evidence_revisions") or [])
+    revisions.extend(loser.get("evidence_revisions") or [])
+    seen_hashes: set[str] = set()
+    deduped: list[dict] = []
+    for rev in sorted(revisions, key=lambda r: int(r.get("fetched_at_ms") or 0),
+                      reverse=True):
+        # Older shape stored only fetched_at_ms + raw_evidence; new shape
+        # adds source_primary_id + evidence_revision_hash. Either way we
+        # dedup on a stable signature.
+        signature = str(rev.get("evidence_revision_hash") or
+                        json.dumps(rev.get("raw_evidence") or rev,
+                                   sort_keys=True, separators=(",", ":")))
+        if signature in seen_hashes:
+            continue
+        seen_hashes.add(signature)
+        deduped.append(rev)
+    winner["evidence_revisions"] = deduped[:8]
+    winner["severity"] = max(
+        (str(instance.get("severity_per_instance") or "unknown")
+         for instance in winner["affected_instances"]),
+        key=lambda value: _SEVERITY_RANK.get(value, 0),
+        default=str(winner.get("severity") or "unknown"),
+    )
+    return winner
+
+
+def _select_withdrawal_checks(envelope: dict, checkpoint: dict[str, int],
+                              now_ms: int) -> list[dict]:
+    """Pick the 25 oldest-checked active alerts. Checkpoint is the per-user
+    {fingerprint: last_checked_ms} map loaded in phase A. Codex r2 M3 + M5:
+    no row-level timestamp consulted; cache is per-user via the checkpoint."""
     active = [row for row in envelope.get("alerts") or []
               if row.get("status") == "active"]
-    active.sort(key=lambda row: int(
-        _withdrawal_check_log.get(row.get("fingerprint"),
-                                  row.get("last_withdrawal_checked_at_ms") or 0)))
+    active.sort(key=lambda row: int(checkpoint.get(row.get("fingerprint"), 0)))
     old = [row for row in active
-           if now_ms - int(row.get("last_withdrawal_checked_at_ms") or now_ms) > 7 * 86_400_000]
+           if now_ms - int(checkpoint.get(row.get("fingerprint"), 0))
+           > 7 * 86_400_000]
     selected = old[:5]
     seen = {row.get("fingerprint") for row in selected}
     selected.extend(row for row in active if row.get("fingerprint") not in seen)
@@ -350,6 +446,12 @@ def _select_withdrawal_checks(envelope: dict, now_ms: int) -> list[dict]:
 def _phase_a(user_id: str, frozen_queries: list[dict]) -> dict:
     fetched_at = alerts.now_ms()
     current = alerts.read(user_id)
+    # Load + seed the per-user withdrawal cursor from its dedicated blob
+    # (Codex r2 M3). _withdrawal_check_log is a hot cache rebuilt each
+    # phase A; the blob is the durable record.
+    checkpoint = watch_checkpoint.read(user_id)
+    for fp, ts in checkpoint.items():
+        _withdrawal_check_log[(user_id, fp)] = ts
     query_results = osv.query_batch(frozen_queries)
     candidates = []
     successful = set()
@@ -362,7 +464,7 @@ def _phase_a(user_id: str, frozen_queries: list[dict]) -> dict:
             if not vuln.get("withdrawn"):
                 candidates.append(_normalize_alert(vuln, query, fetched_at))
     withdrawals = {}
-    for row in _select_withdrawal_checks(current, fetched_at):
+    for row in _select_withdrawal_checks(current, checkpoint, fetched_at):
         advisory_id = str(row.get("osv_primary_id") or "")
         if advisory_id:
             withdrawals[row["fingerprint"]] = osv.fetch_for_withdrawal_check(advisory_id)
@@ -372,6 +474,7 @@ def _phase_a(user_id: str, frozen_queries: list[dict]) -> dict:
         "successful": successful,
         "candidates": candidates,
         "withdrawals": withdrawals,
+        "checkpoint": checkpoint,
     }
 
 
@@ -393,6 +496,13 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
                     "error": envelope["_read_error"]}
         prev_hash = alerts.semantic_hash(envelope)
         prev_commit_id = envelope.get("commit_id") or ""
+        # Capture existing-alert fingerprints from the AUTHORITATIVE initial
+        # read so the over-capacity fallback below (Codex r2 C3) doesn't
+        # depend on a transient re-read that could return an empty envelope
+        # on storage error and wipe the user's state.
+        original_fps = {row["fingerprint"]
+                        for row in envelope.get("alerts") or []
+                        if row.get("fingerprint")}
         envelope, pruned = alerts.prune(envelope, at_ms=phase_a["fetched_at_ms"])
         rows = {row["fingerprint"]: row for row in envelope.get("alerts") or []}
         # Claude r1 review M2: pre-merge any pre-existing alias-collision
@@ -481,12 +591,11 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
             if not row:
                 continue
             fetched = phase_a["fetched_at_ms"]
-            # Claude r1 review C2: persist the check timestamp on the row so
-            # the rotating-cursor schedule survives restart. The in-process
-            # _withdrawal_check_log is a hot cache; the row field is the
-            # durable source of truth.
-            row["last_withdrawal_checked_at_ms"] = fetched
-            _withdrawal_check_log[fp] = fetched
+            # Codex r2 M3 + M5 — cursor lives in watch_checkpoint, keyed by
+            # (user_id, fingerprint) so it can't contaminate other users.
+            # Updated unconditionally so non-successful outcomes still
+            # advance the cursor (avoids stuck-on-flapping-OSV starvation).
+            _withdrawal_check_log[(user_id, fp)] = fetched
             if result.get("status") == "SUCCESS":
                 prior_source = row.get("source_status")
                 row["source_status"] = "available"
@@ -512,16 +621,39 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
                 prev_root=prev_root, prev_hash=prev_hash,
                 prev_commit_id=prev_commit_id)
         except ValueError:
-            # Preserve all existing alerts. Drop only newly discovered rows until it fits.
-            old_fps = {row["fingerprint"] for row in alerts.read(user_id).get("alerts") or []}
+            # Codex r2 C3 — use fingerprints from the AUTHORITATIVE pre-mutation
+            # read, not a fresh re-read. alerts.read returns an empty envelope on
+            # storage error, which would have wiped the user's entire alert state
+            # during a transient sidecar blip.
             envelope["alerts"] = [row for row in envelope["alerts"]
-                                  if row["fingerprint"] in old_fps]
+                                  if row["fingerprint"] in original_fps]
             envelope["incomplete_capacity_dropped_recent"] = len(rows) - len(envelope["alerts"])
             commit = alerts.commit_locked(
                 user_id, envelope, f"scan-{scan_id}-bounded",
                 prev_root=prev_root, prev_hash=prev_hash,
                 prev_commit_id=prev_commit_id)
+        # Codex r2 M3 — persist the withdrawal-check cursor in its own blob.
+        # Only fingerprints for ACTIVE alerts we just committed; resolved
+        # or withdrawn alerts don't need a cursor entry. Failure is
+        # best-effort: the in-memory cache still holds the cursor for this
+        # process's lifetime.
         stored_fps = {row["fingerprint"] for row in envelope["alerts"]}
+        active_fps = {row["fingerprint"] for row in envelope["alerts"]
+                      if row.get("status") == "active"}
+        active_checkpoint = {
+            fp: int(_withdrawal_check_log.get((user_id, fp), 0))
+            for fp in active_fps
+            if (user_id, fp) in _withdrawal_check_log
+        }
+        if active_checkpoint:
+            try:
+                watch_checkpoint.write_locked(user_id, active_checkpoint)
+            except Exception as exc:
+                audit_events.append({
+                    "kind": "WATCH_CHECKPOINT_WRITE_FAILED",
+                    "ts": phase_a["fetched_at_ms"],
+                    "error": str(exc)[:240],
+                })
         audit_events = [
             event for event in audit_events
             if event.get("fingerprint") in stored_fps
@@ -587,6 +719,9 @@ async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> 
         if user_id in _in_flight_scans:
             raise ScanAlreadyRunning("a scan is already running for this user")
         _in_flight_scans.add(user_id)
+    # Codex r2 M1 — every exception path between here and task hand-off must
+    # release the lease, otherwise scan_status.create / create_task failures
+    # strand the user. Once the task is running, its own finally discards.
     try:
         entry = await asyncio.to_thread(
             watch_subscriptions.consume_preview, user_id, preview_token)
@@ -595,19 +730,18 @@ async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> 
             raise ScanConsentDrift("OSV watch is not opted in")
         if sub.get("last_consented_fingerprint") != entry["identity_fingerprint"]:
             raise ScanConsentDrift("dependency identities changed since consent")
+        scan_id = f"scan-{uuid.uuid4().hex[:16]}"
+        scan_status.create(scan_id, user_id)
+        task = asyncio.create_task(run_scan(
+            user_id, scan_id, entry["queries"], entry["identity_fingerprint"],
+            resolve_model))
+        _active_tasks.add(task)
+        task.add_done_callback(_active_tasks.discard)
+        return {"status": "accepted", "scan_id": scan_id}
     except Exception:
-        # Release the lease so the user can retry without waiting for a TTL.
         async with _in_flight_lock:
             _in_flight_scans.discard(user_id)
         raise
-    scan_id = f"scan-{uuid.uuid4().hex[:16]}"
-    scan_status.create(scan_id, user_id)
-    task = asyncio.create_task(run_scan(
-        user_id, scan_id, entry["queries"], entry["identity_fingerprint"],
-        resolve_model))
-    _active_tasks.add(task)
-    task.add_done_callback(_active_tasks.discard)
-    return {"status": "accepted", "scan_id": scan_id}
 
 
 async def scheduled_loop(stop: asyncio.Event, resolve_model) -> None:
@@ -617,24 +751,32 @@ async def scheduled_loop(stop: asyncio.Event, resolve_model) -> None:
             or os.environ.get("BUDDIES_WATCH", "0") != "1"):
         return
     # Claude r1 review M6: env-tunable cadence. Default 2h; lower for testing.
+    # Codex r2 M4 — clamp to a positive minimum so a 0 or negative value
+    # can't busy-loop the scheduler.
     try:
         interval = int(os.environ.get("BUDDIES_WATCH_INTERVAL_SEC", "7200"))
     except ValueError:
         interval = 7200
+    interval = max(_MIN_WATCH_INTERVAL_SEC, interval)
     while not stop.is_set():
         for user_id in await asyncio.to_thread(watch_subscriptions.opted_in_user_ids):
             if stop.is_set():
                 return
+            # Codex r2 MINOR — keep the lease tied to setup success. We
+            # only enter _in_flight_scans once preview+consume succeed AND
+            # the asyncio.Task is registered. Anything that raises before
+            # that lets the next user run.
             try:
                 preview = await asyncio.to_thread(watch_subscriptions.preview, user_id)
                 token_entry = await asyncio.to_thread(
                     watch_subscriptions.consume_preview, user_id, preview["preview_token"])
-                # Scheduled scans use the same frozen preview contract, but do not
-                # consume a user's manual preview token.
-                async with _in_flight_lock:
-                    if user_id in _in_flight_scans:
-                        continue
-                    _in_flight_scans.add(user_id)
+            except Exception:
+                continue
+            async with _in_flight_lock:
+                if user_id in _in_flight_scans:
+                    continue
+                _in_flight_scans.add(user_id)
+            try:
                 scan_id = f"scan-{uuid.uuid4().hex[:16]}"
                 scan_status.create(scan_id, user_id)
                 task = asyncio.create_task(run_scan(
@@ -643,7 +785,8 @@ async def scheduled_loop(stop: asyncio.Event, resolve_model) -> None:
                 _active_tasks.add(task)
                 task.add_done_callback(_active_tasks.discard)
             except Exception:
-                pass
+                async with _in_flight_lock:
+                    _in_flight_scans.discard(user_id)
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except asyncio.TimeoutError:
