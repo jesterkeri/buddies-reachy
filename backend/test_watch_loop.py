@@ -939,8 +939,8 @@ def test_candidate_insertion_uses_canonical_match(monkeypatch, tmp_path):
 
 
 def test_revision_dedup_handles_explicit_hash():
-    """Codex r5 MINOR-3 — revisions carrying evidence_revision_hash must
-    also dedup against the current evidence."""
+    """Hash-only revisions dedup against the same explicit hash, while
+    inline evidence still dedups against current raw_evidence."""
     raw_now = {"advisory_summary": "BODY"}
     explicit_hash = "deadbeef"
     revisions = [
@@ -977,6 +977,9 @@ def test_revision_dedup_handles_explicit_hash():
             if r.get("raw_evidence")]
     current_sig = json.dumps(raw_now, sort_keys=True, separators=(",", ":"))
     assert current_sig not in sigs
+    hash_only = [r for r in merged["evidence_revisions"]
+                 if r.get("evidence_revision_hash") == explicit_hash]
+    assert len(hash_only) == 1
 
 
 def test_purge_user_state_holds_profile_lock_and_returns_status(monkeypatch, tmp_path):
@@ -1016,3 +1019,82 @@ def test_dep_identity_module_imports_cleanly():
     import dep_identity as fresh
     importlib.reload(fresh)
     assert fresh.canonical_identity("npm", "Foo") == "npm:foo"
+
+
+def test_fingerprint_recanonicalizes_query_identity():
+    vuln = {"id": "GHSA-X"}
+    dotted = {
+        "ecosystem": "pypi", "name": "zope.interface",
+        "identity": "untrusted:wrong",
+    }
+    dashed = {
+        "ecosystem": "PyPI", "name": "zope-interface",
+        "identity": "also:wrong",
+    }
+    assert watch_loop._fingerprint(vuln, dotted) == watch_loop._fingerprint(vuln, dashed)
+
+
+def test_mixed_ecosystem_identity_boundaries_stay_consistent(monkeypatch, tmp_path):
+    """One envelope exercises PyPI equivalence, npm case folding, and Go
+    case preservation through candidate insertion and reconciliation."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    install_storage(monkeypatch)
+    watch_loop._withdrawal_check_log.clear()
+    monkeypatch.setattr(watch_subscriptions, "is_denied", lambda uid: False)
+    monkeypatch.setattr(watch_subscriptions, "read",
+                        lambda uid: {"opted_in": True,
+                                     "last_consented_fingerprint": "fp",
+                                     "consented_private_deps": []})
+    monkeypatch.setattr(watch_subscriptions, "profile_queries", lambda profile: [])
+    monkeypatch.setattr(watch_subscriptions, "identity_fingerprint", lambda queries: "fp")
+    import tech_profile as tp
+    monkeypatch.setattr(tp, "read_profile", lambda uid: {})
+
+    seed = alerts._empty("alice")
+    seed["alerts"] = [
+        _row_with_dep("pypi", "zope.interface", "py-seed", "GHSA-PY"),
+        _row_with_dep("npm", "LoDash", "npm-seed", "GHSA-NPM"),
+        _row_with_dep("gomod", "github.com/Owner/Repo", "go-upper", "GHSA-GO"),
+        _row_with_dep("gomod", "github.com/owner/repo", "go-lower", "GHSA-GO"),
+    ]
+    with __import__("tech_profile")._profile_lock:
+        alerts.commit_locked("alice", seed, "seed")
+
+    candidates = [
+        _row_with_dep("PyPI", "zope-interface", "py-new", "CVE-PY", ["GHSA-PY"]),
+        _row_with_dep("NPM", "lodash", "npm-new", "CVE-NPM", ["GHSA-NPM"]),
+    ]
+    phase_a = {
+        "fetched_at_ms": 5_000,
+        "query_results": [],
+        "successful": {
+            (dep_identity.canonical_identity("pypi", "zope-interface"), "1.0"),
+            (dep_identity.canonical_identity("npm", "lodash"), "1.0"),
+            (dep_identity.canonical_identity("gomod", "github.com/Owner/Repo"), "1.0"),
+            (dep_identity.canonical_identity("gomod", "github.com/owner/repo"), "1.0"),
+        },
+        "candidates": candidates,
+        "withdrawals": {},
+        "checkpoint": {},
+    }
+    watch_loop._phase_b_sync("alice", "mixed", "fp", phase_a)
+    stored = alerts.read("alice").get("alerts") or []
+    assert len(stored) == 4
+    identities = {
+        dep_identity.canonical_identity(row["ecosystem"], row["dep_name"])
+        for row in stored
+    }
+    assert identities == {
+        "pypi:zope-interface",
+        "npm:lodash",
+        "gomod:github.com/Owner/Repo",
+        "gomod:github.com/owner/repo",
+    }
+    by_identity = {
+        dep_identity.canonical_identity(row["ecosystem"], row["dep_name"]): row
+        for row in stored
+    }
+    assert by_identity["pypi:zope-interface"]["status"] == "active"
+    assert by_identity["npm:lodash"]["status"] == "active"
+    assert by_identity["gomod:github.com/Owner/Repo"]["status"] == "resolved"
+    assert by_identity["gomod:github.com/owner/repo"]["status"] == "resolved"

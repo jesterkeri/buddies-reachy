@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 import time
 import uuid
 
@@ -30,6 +31,8 @@ _active_tasks: set[asyncio.Task] = set()
 # v1 single-user — no LRU bound (Codex r4 MINOR-3). Multi-tenant v2+ will
 # need per-user purge on opt-out + a global cap to avoid unbounded growth.
 _withdrawal_check_log: dict[tuple[str, str], int] = {}
+# When both locks are needed, acquire tech_profile._profile_lock first.
+_withdrawal_check_log_lock = threading.Lock()
 
 _SEVERITY_RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _STATUS_RANK = {"active": 0, "resolved": 1, "withdrawn": 2}
@@ -59,11 +62,11 @@ def purge_user_state(user_id: str) -> tuple[int, str | None]:
     entries_dropped = 0
     checkpoint_error: str | None = None
     with tech_profile._profile_lock:
-        keys = [key for key in list(_withdrawal_check_log.keys())
-                if key[0] == user_id]
-        for key in keys:
-            _withdrawal_check_log.pop(key, None)
-            entries_dropped += 1
+        with _withdrawal_check_log_lock:
+            keys = [key for key in _withdrawal_check_log if key[0] == user_id]
+            for key in keys:
+                _withdrawal_check_log.pop(key, None)
+                entries_dropped += 1
         try:
             watch_checkpoint.write_locked(user_id, {})
         except Exception as exc:
@@ -132,7 +135,8 @@ def _severity(vuln: dict) -> tuple[str, str]:
 
 
 def _fingerprint(vuln: dict, query: dict) -> str:
-    raw = "|".join((str(vuln.get("id") or ""), query["identity"]))
+    identity = _canonical_identity(query.get("ecosystem"), query.get("name"))
+    raw = "|".join((str(vuln.get("id") or ""), identity))
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
@@ -303,11 +307,10 @@ def _merge_existing_collisions(rows: dict) -> tuple[dict, list[dict]]:
     # and a different package's alert sharing a CVE id cannot. Codex r4
     # CRITICAL — normalization is ecosystem-aware so Go module case
     # sensitivity is preserved while PyPI PEP 503 equivalence is honored.
-    by_dep: dict[tuple[str, str], dict] = {}
+    by_dep: dict[str, dict] = {}
     for fp, row in rows.items():
         eco = str(row.get("ecosystem") or "")
-        key = (eco.lower(),
-               _normalize_dep_name(eco, str(row.get("dep_name") or "")))
+        key = _canonical_identity(eco, str(row.get("dep_name") or ""))
         by_dep.setdefault(key, {})[fp] = row
 
     merged: dict[str, dict] = {}
@@ -462,11 +465,10 @@ def _merge_winner_with_loser(winner: dict, loser: dict) -> dict:
                 "fetched_at_ms": loser_updated,
                 "raw_evidence": loser_evidence,
             })
-    # Codex r4 MINOR-4 + r5 MINOR-3 — drop any revision that exactly matches
-    # the winner's CURRENT raw_evidence. Revisions can carry data in two
-    # shapes (raw_evidence inline OR evidence_revision_hash); the dedup
-    # checks BOTH against the current-evidence signature so the live
-    # evidence never appears simultaneously as a historical revision.
+    # Drop any revision whose inline raw_evidence matches the winner's
+    # current evidence. Hash-only revisions cannot be compared to current
+    # evidence without a documented hash algorithm, so preserve them while
+    # deduplicating equal explicit hashes against one another.
     current_signature = json.dumps(winner.get("raw_evidence") or {},
                                    sort_keys=True, separators=(",", ":"))
     seen_hashes: set[str] = {current_signature}
@@ -524,11 +526,12 @@ def _phase_a(user_id: str, frozen_queries: list[dict]) -> dict:
     # a failed prior checkpoint write doesn't undo fairness on the next
     # scan. Hot cache always wins for keys present in both.
     checkpoint = watch_checkpoint.read(user_id)
-    for fp, ts in checkpoint.items():
-        key = (user_id, fp)
-        _withdrawal_check_log.setdefault(key, ts)
-    user_cache = {fp: ts for (uid, fp), ts in _withdrawal_check_log.items()
-                  if uid == user_id}
+    with _withdrawal_check_log_lock:
+        for fp, ts in checkpoint.items():
+            key = (user_id, fp)
+            _withdrawal_check_log.setdefault(key, ts)
+        user_cache = {fp: ts for (uid, fp), ts in _withdrawal_check_log.items()
+                      if uid == user_id}
     query_results = osv.query_batch(frozen_queries)
     candidates = []
     successful = set()
@@ -640,7 +643,7 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
             kept_instances = []
             for instance in row.get("affected_instances") or []:
                 triple = (
-                    f"{row.get('ecosystem')}:{row.get('dep_name')}".lower(),
+                    _canonical_identity(row.get("ecosystem"), row.get("dep_name")),
                     instance.get("version"),
                 )
                 candidate_has_instance = any(
@@ -660,7 +663,7 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
                 default="unknown",
             )
             triple_rows = {
-                (f"{row.get('ecosystem')}:{row.get('dep_name')}".lower(),
+                (_canonical_identity(row.get("ecosystem"), row.get("dep_name")),
                  instance.get("version"))
                 for instance in row.get("affected_instances") or []
             }
@@ -679,7 +682,8 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
             # (user_id, fingerprint) so it can't contaminate other users.
             # Updated unconditionally so non-successful outcomes still
             # advance the cursor (avoids stuck-on-flapping-OSV starvation).
-            _withdrawal_check_log[(user_id, fp)] = fetched
+            with _withdrawal_check_log_lock:
+                _withdrawal_check_log[(user_id, fp)] = fetched
             if result.get("status") == "SUCCESS":
                 prior_source = row.get("source_status")
                 row["source_status"] = "available"
@@ -724,11 +728,12 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
         stored_fps = {row["fingerprint"] for row in envelope["alerts"]}
         active_fps = {row["fingerprint"] for row in envelope["alerts"]
                       if row.get("status") == "active"}
-        active_checkpoint = {
-            fp: int(_withdrawal_check_log.get((user_id, fp), 0))
-            for fp in active_fps
-            if (user_id, fp) in _withdrawal_check_log
-        }
+        with _withdrawal_check_log_lock:
+            active_checkpoint = {
+                fp: int(_withdrawal_check_log.get((user_id, fp), 0))
+                for fp in active_fps
+                if (user_id, fp) in _withdrawal_check_log
+            }
         # Codex r4 MINOR-1 — call write_locked unconditionally. An empty
         # mapping deletes the file so stale checkpoint state can't survive
         # after every active alert disappears.

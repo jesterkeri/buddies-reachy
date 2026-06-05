@@ -2,7 +2,7 @@
 
 Shared by:
 - watch_subscriptions.profile_queries (query dedup + consent fingerprint)
-- watch_loop._fingerprint (alert identity via query["identity"])
+- watch_loop._fingerprint (alert identity recomputed from ecosystem + name)
 - watch_loop._merge_existing_collisions (collision grouping)
 - watch_loop._phase_b_sync candidate-loop alias check
 - watch_loop alert candidate normalization

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import crypto_helpers
+import dep_identity
 import memory
 import storage_client
 import tech_profile
@@ -100,7 +101,7 @@ def serialized_size(envelope: dict) -> int:
 
 
 def _advisory_fingerprint(advisory_id: str, ecosystem: str, dep_name: str) -> str:
-    identity = f"{ecosystem}:{dep_name}".lower()
+    identity = dep_identity.canonical_identity(ecosystem, dep_name)
     return hashlib.sha256(f"{advisory_id}|{identity}".encode()).hexdigest()[:32]
 
 

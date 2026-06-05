@@ -77,8 +77,6 @@ def write_locked(user_id: str, mapping: dict[str, int]) -> str | None:
             path.unlink()
         except FileNotFoundError:
             pass
-        except Exception:
-            pass
         return None
     # Bound the stored map — newest last_checked first, drop the oldest if
     # we ever exceed MAX_ENTRIES. Missing entries become "oldest" on the

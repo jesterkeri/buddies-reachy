@@ -43,6 +43,15 @@ def test_prune_suppresses_alias_fingerprints():
     assert alerts._advisory_fingerprint("CVE-1", "npm", "next") in pruned["pruned_fingerprints"]
 
 
+def test_advisory_fingerprint_uses_canonical_dependency_identity():
+    assert alerts._advisory_fingerprint(
+        "CVE-1", "PyPI", "zope.interface") == alerts._advisory_fingerprint(
+            "CVE-1", "pypi", "zope-interface")
+    assert alerts._advisory_fingerprint(
+        "CVE-1", "gomod", "github.com/Owner/Repo") != alerts._advisory_fingerprint(
+            "CVE-1", "gomod", "github.com/owner/repo")
+
+
 def test_commit_locked_skips_reread_when_prev_hash_supplied(monkeypatch):
     """Claude r1 review M1 — callers that already read the envelope must be
     able to commit without a second sidecar GET."""
