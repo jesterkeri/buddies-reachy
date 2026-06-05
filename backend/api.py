@@ -36,6 +36,7 @@ import memory
 import storage_client
 import summarizer
 import tech_profile
+import dev_news
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -495,6 +496,13 @@ async def tech_profile_update(req: Request):
                 sess["tech_profile"] = fresh
     except Exception as e:
         print(f"[tech_profile] cache refresh skipped after successful update: {e}")
+    # P2.2 — drop the dev-news cache AND bump the profile version so any
+    # in-flight news fetch from before this update gets its cache write
+    # rejected at completion time (Codex r1 MAJOR cache race).
+    try:
+        dev_news.clear_dev_news_cache(user_id)
+    except Exception:
+        pass
     return result
 
 
@@ -535,11 +543,69 @@ async def tech_profile_clear(req: Request, user_id: str = ""):
         for sess in ACTIVE_SESSIONS.values():
             if sess.get("user_id") == user_id:
                 sess["tech_profile"] = ""
+        # P2.2 — dev news was ranked against the now-deleted profile. Clear it
+        # so the next read re-ranks against the (now empty) profile.
+        dev_news.clear_dev_news_cache(user_id)
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
     return result
+
+
+# ── P2.2 — Curated developer news ranked by the user's tech profile ──────
+
+@core_app.get("/api/dev-news/preview")
+async def dev_news_preview(req: Request, user_id: str = ""):
+    """Codex r2 MAJOR — return WHICH terms would be transmitted if the
+    user clicked Fetch News, WITHOUT contacting HN/GitHub. The frontend
+    uses this to disclose the outbound payload before any external call,
+    so the user can decide whether to proceed."""
+    deny = _check_same_origin(req)
+    if deny:
+        return JSONResponse(status_code=403, content={"error": deny})
+    if not user_id:
+        return {"terms_used": [], "suppressed_term_count": 0,
+                "profile_present": False}
+    try:
+        memory._validate_id(user_id, kind="user_id")
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    loop = asyncio.get_running_loop()
+    preview = await loop.run_in_executor(
+        None, lambda: dev_news.preview_terms(user_id))
+    return preview
+
+
+@core_app.get("/api/dev-news")
+async def dev_news_get(req: Request, user_id: str = "", refresh: str = "",
+                        preview_token: str = ""):
+    """Return ranked dev news (HN + GitHub Search) filtered by the user's
+    tech profile. Codex r3 MAJOR — REQUIRES a `preview_token` from
+    /api/dev-news/preview so the transmitted terms are bound to the
+    disclosure the user actually saw. A stale token (profile changed
+    since preview) returns 409 with code=preview_stale; the frontend must
+    re-call /preview before retrying."""
+    deny = _check_same_origin(req)
+    if deny:
+        return JSONResponse(status_code=403, content={"error": deny})
+    if not user_id:
+        return JSONResponse(status_code=400, content={"error": "user_id required"})
+    try:
+        memory._validate_id(user_id, kind="user_id")
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    force = refresh in ("1", "true", "yes")
+    loop = asyncio.get_running_loop()
+    try:
+        payload = await loop.run_in_executor(
+            None, lambda: dev_news.get_dev_news(
+                user_id, preview_token=preview_token, force_refresh=force))
+    except dev_news.PreviewTokenInvalid as e:
+        return JSONResponse(
+            status_code=409,
+            content={"error": str(e), "code": "preview_stale"})
+    return payload
 
 
 @core_app.get("/api/memory/sessions")

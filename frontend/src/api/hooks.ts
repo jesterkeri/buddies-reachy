@@ -296,6 +296,124 @@ export async function forgetStoredSession(sessionId: string): Promise<void> {
   await fetch(`/api/sessions/${encodeURIComponent(sessionId)}?${qs}`, { method: 'DELETE' }).catch(() => {});
 }
 
+// ── P2.4 / P2.2 — tech profile + dev news (Dev Info tab) ──────────────
+
+export interface TechProfileDepRow {
+  key: string;
+  ecosystem: string;
+  name: string;
+  versions: string[];
+  repo_count: number;
+  last_seen: number;
+  affinity: number;
+  repos: string[];
+}
+
+export interface TechProfileServiceRow {
+  name: string;
+  detected_via: string[];
+  evidence: 'config' | 'dep';
+  repo_count: number;
+  last_seen: number;
+  affinity: number;
+  repos: string[];
+}
+
+export interface TechProfileLanguageRow {
+  name: string;
+  repo_count: number;
+  last_seen: number;
+  affinity: number;
+}
+
+export interface TechProfileSummary {
+  deps: TechProfileDepRow[];
+  services: TechProfileServiceRow[];
+  languages: TechProfileLanguageRow[];
+  repos_seen: number;
+  deps_total?: number;
+  services_total?: number;
+  languages_total?: number;
+}
+
+/** GET /api/tech-profile?user_id=... — ranked summary for the Dev Info tab.
+ *  Codex r1 MAJOR — throws on network / HTTP failure so the UI can render
+ *  "couldn't reach backend" instead of falsely claiming "nothing observed". */
+export async function getTechProfileSummary(): Promise<TechProfileSummary> {
+  const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
+  const res = await fetch(`/api/tech-profile?${qs}`);
+  if (!res.ok) throw new Error(`tech-profile fetch failed: HTTP ${res.status}`);
+  const body = await res.json();
+  return body.summary || body;
+}
+
+export interface DevNewsItem {
+  title: string;
+  url: string;
+  source: 'hn' | 'github';
+  posted_at: number;
+  score: number;
+  profile_matches: string[];
+  points?: number;
+  comments?: number;
+  stars?: number;
+  language?: string;
+  query_term?: string;
+}
+
+export interface DevNewsPayload {
+  items: DevNewsItem[];
+  terms_used: Array<{ term: string; weight: number; kind?: 'service' | 'dep' | 'language' }>;
+  suppressed_term_count?: number;  // Codex r1 CRITICAL — UI disclosure
+  fetched_at: number;
+  cache_age_seconds: number;
+  source_errors: string[];
+  deadline_hit?: boolean;
+}
+
+/** PreviewStale is thrown when /dev-news returns 409 (profile changed
+ *  between preview and fetch). Caller must re-run /preview and show the
+ *  new disclosure before retrying. */
+export class PreviewStaleError extends Error {
+  constructor() { super('preview stale; please re-confirm the new outbound terms'); }
+}
+
+/** GET /api/dev-news?user_id=...&preview_token=...&refresh=1 — ranked news,
+ *  cached server-side for 15 min. Requires a `preview_token` from
+ *  getDevNewsPreview() so the transmitted terms are bound to disclosure
+ *  (Codex r3 MAJOR). On 409, throws PreviewStaleError. */
+export async function getDevNews(opts: { previewToken: string; refresh?: boolean }): Promise<DevNewsPayload> {
+  const params: Record<string, string> = {
+    user_id: getUserEntityId(),
+    preview_token: opts.previewToken,
+  };
+  if (opts.refresh) params.refresh = '1';
+  const qs = new URLSearchParams(params).toString();
+  const res = await fetch(`/api/dev-news?${qs}`);
+  if (res.status === 409) throw new PreviewStaleError();
+  if (!res.ok) throw new Error(`dev-news fetch failed: HTTP ${res.status}`);
+  return res.json();
+}
+
+export interface DevNewsPreview {
+  terms_used: Array<{ term: string; weight: number; kind?: 'service' | 'dep' | 'language' }>;
+  suppressed_term_count: number;
+  profile_present: boolean;
+  preview_token: string;
+  expires_in_seconds: number;
+}
+
+/** GET /api/dev-news/preview — returns the terms that WOULD be transmitted
+ *  if the user clicked Fetch News, WITHOUT contacting HN/GitHub. Returns
+ *  a preview_token that the subsequent /dev-news call MUST present so the
+ *  server can prove transmission matched disclosure (Codex r3 MAJOR). */
+export async function getDevNewsPreview(): Promise<DevNewsPreview> {
+  const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
+  const res = await fetch(`/api/dev-news/preview?${qs}`);
+  if (!res.ok) throw new Error(`dev-news preview failed: HTTP ${res.status}`);
+  return res.json();
+}
+
 export function useMessages(viewingSessionId?: string) {
   const isViewingPast = viewingSessionId && viewingSessionId !== activeSessionId;
   const queryClient = useQueryClient();

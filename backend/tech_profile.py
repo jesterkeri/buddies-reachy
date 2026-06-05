@@ -49,6 +49,11 @@ _MAX_SERVICES_PER_SNAPSHOT = 40
 _NAME_RE = re.compile(r"^[A-Za-z0-9@/_.+\-]{1,160}$")
 _SERVICE_RE = re.compile(r"^[a-z0-9_\-]{1,64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$")
+# Codex P2.2 r1 MAJOR — `primaryLanguage` flows into the dev-news GitHub
+# Search `q=language:<lang>` qualifier. Even though dev_news re-validates,
+# enforce at the storage boundary so a crafted language string can't
+# pollute the profile in the first place.
+_LANG_RE = re.compile(r"^[A-Za-z0-9_+\-#]{1,32}$")
 _EVIDENCE_CONFIG = "config"
 _EVIDENCE_DEP = "dep"
 
@@ -429,7 +434,10 @@ def update_from_repo(user_id: str, snapshot: dict) -> dict:
         evidence = _EVIDENCE_CONFIG if detected_via in _CONFIG_VIA_ALLOWLIST else _EVIDENCE_DEP
         svcs_in.append((name, detected_via, evidence))
 
-    lang = _safe_str(snapshot.get("primaryLanguage"), max_len=64)
+    lang_raw = _safe_str(snapshot.get("primaryLanguage"), max_len=64)
+    # Codex P2.2 r1 MAJOR — reject malformed language strings before storage.
+    # Empty string is fine (the snapshot just has no language info).
+    lang = lang_raw if (not lang_raw or _LANG_RE.fullmatch(lang_raw)) else ""
 
     accepted_deps = 0
     accepted_svcs = 0

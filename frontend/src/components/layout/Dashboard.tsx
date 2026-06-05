@@ -9,6 +9,7 @@ import TaskBoard from '../tasks/TaskBoard';
 import ActivityFeed from '../activity/ActivityFeed';
 import SettingsPage from '../settings/SettingsPage';
 import SettingsTab from '../settings/SettingsTab';
+import DevInfoTab from '../devinfo/DevInfoTab';
 import WarRoomTimeline from '../warroom/WarRoomTimeline';
 import ReceiptTrail from '../receipts/ReceiptTrail';
 
@@ -49,6 +50,7 @@ export default function Dashboard() {
             {activeTab === 'activity' && <ActivityFeed />}
             {activeTab === 'connect' && <SettingsPage />}
             {activeTab === 'receipts' && <ReceiptTrail />}
+            {activeTab === 'devinfo' && <DevInfoTab />}
             {activeTab === 'settings' && <SettingsTab />}
           </div>
 

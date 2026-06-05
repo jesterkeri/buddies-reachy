@@ -12,12 +12,14 @@ const tabs: { id: TabId; label: string; enabled: boolean }[] = [
   { id: 'office', label: 'HQ', enabled: true },
   { id: 'tasks', label: 'MISSIONS', enabled: true },
   { id: 'activity', label: 'INTEL', enabled: true },
+  { id: 'devinfo', label: 'DEV INFO', enabled: true },
   { id: 'receipts', label: '0G LEDGER', enabled: true },
   { id: 'settings', label: 'SETTINGS', enabled: true },
-  // SETTINGS hosts both the 0G MEMORY panel and the GITHUB repo connector
-  // (real PAT -> api.github.com viewer; token stays client-side). The old
-  // CONNECT bring-your-own-key provider config stays hidden — this build is
-  // all-0G. START/END session controls remain in the header.
+  // DEV INFO (P2.2) shows the user's tech profile (P2.4), agent capability
+  // matrix, connected-repo at-a-glance, and curated news ranked by their
+  // tech profile (HN + GitHub Search). SETTINGS keeps the 0G MEMORY panel
+  // and the GITHUB repo connector (real PAT -> api.github.com viewer;
+  // token stays client-side).
 ];
 
 function formatTimer(seconds: number): string {
