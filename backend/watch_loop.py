@@ -24,13 +24,58 @@ _in_flight_scans: set[str] = set()
 _active_tasks: set[asyncio.Task] = set()
 # Codex r2 M5 — keyed by (user_id, fingerprint) so common advisories across
 # users can't contaminate one another's withdrawal-poll cursor. The
-# operational checkpoint blob (watch_checkpoint.py) is the durable record;
-# this dict is a hot cache rebuilt from the blob each phase A.
+# operational checkpoint file (watch_checkpoint.py) is the durable record;
+# this dict is a hot cache rebuilt from the file each phase A.
+# v1 single-user — no LRU bound (Codex r4 MINOR-3). Multi-tenant v2+ will
+# need per-user purge on opt-out + a global cap to avoid unbounded growth.
 _withdrawal_check_log: dict[tuple[str, str], int] = {}
 
 _SEVERITY_RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _STATUS_RANK = {"active": 0, "resolved": 1, "withdrawn": 2}
 _MIN_WATCH_INTERVAL_SEC = 60
+
+_PEP503_RE = __import__("re").compile(r"[-_.]+")
+
+
+def purge_user_state(user_id: str) -> None:
+    """Drop a user's hot-cache entries AND their on-disk checkpoint file.
+    Called from watch_subscriptions.durable_opt_out so re-opting in
+    doesn't reuse stale withdrawal scheduling timestamps (Codex r4 MINOR-2).
+    Safe to call on a never-seen user_id."""
+    keys = [key for key in list(_withdrawal_check_log.keys())
+            if key[0] == user_id]
+    for key in keys:
+        _withdrawal_check_log.pop(key, None)
+    try:
+        watch_checkpoint.write_locked(user_id, {})
+    except Exception:
+        # Best-effort — opt-out has already durably committed; checkpoint
+        # cleanup failure must not propagate.
+        pass
+
+
+def _normalize_dep_name(ecosystem: str, name: str) -> str:
+    """Ecosystem-aware dep_name normalization for collision grouping.
+
+    Codex r4 CRITICAL — a blanket lowercase merged distinct Go modules
+    such as github.com/Owner/Repo and github.com/owner/repo. The earlier
+    PyPI fix also missed PEP 503's `[-_.]+` collapse so zope.interface
+    and zope-interface stayed split.
+
+    Rules per ecosystem:
+      - PyPI: PEP 503 — lowercase, collapse [-_.]+ to a single hyphen.
+      - npm: lowercase (the registry is case-insensitive for lookups).
+      - Go: preserve case (module paths are case-sensitive).
+      - crates.io: preserve until registry semantics are confirmed.
+      - anything else: preserve.
+    """
+    eco = (ecosystem or "").lower()
+    raw = name or ""
+    if eco == "pypi":
+        return _PEP503_RE.sub("-", raw.lower())
+    if eco == "npm":
+        return raw.lower()
+    return raw
 
 
 class ScanAlreadyRunning(Exception):
@@ -260,15 +305,16 @@ def _merge_existing_collisions(rows: dict) -> tuple[dict, list[dict]]:
     if not rows:
         return rows, []
 
-    # Group by (ecosystem, dep_name) FIRST; collisions only form within a
-    # group. Two lodash alerts can collide; a lodash alert and a different
-    # package's alert sharing a CVE id cannot. Both axes are lowercased
-    # because PyPI is case-insensitive (PEP 503: Django and django are the
-    # same package; Codex r3 MINOR-2).
+    # Group by (ecosystem, normalized dep_name) FIRST; collisions only
+    # form within a group. Two lodash alerts can collide; a lodash alert
+    # and a different package's alert sharing a CVE id cannot. Codex r4
+    # CRITICAL — normalization is ecosystem-aware so Go module case
+    # sensitivity is preserved while PyPI PEP 503 equivalence is honored.
     by_dep: dict[tuple[str, str], dict] = {}
     for fp, row in rows.items():
-        key = (str(row.get("ecosystem") or "").lower(),
-               str(row.get("dep_name") or "").lower())
+        eco = str(row.get("ecosystem") or "")
+        key = (eco.lower(),
+               _normalize_dep_name(eco, str(row.get("dep_name") or "")))
         by_dep.setdefault(key, {})[fp] = row
 
     merged: dict[str, dict] = {}
@@ -423,7 +469,12 @@ def _merge_winner_with_loser(winner: dict, loser: dict) -> dict:
                 "fetched_at_ms": loser_updated,
                 "raw_evidence": loser_evidence,
             })
-    seen_hashes: set[str] = set()
+    # Codex r4 MINOR-4 — drop any revision that exactly matches the
+    # winner's CURRENT raw_evidence so it isn't both the live evidence
+    # and a historical revision at the same time.
+    current_signature = json.dumps(winner.get("raw_evidence") or {},
+                                   sort_keys=True, separators=(",", ":"))
+    seen_hashes: set[str] = {current_signature}
     deduped: list[dict] = []
     for rev in sorted(revisions, key=lambda r: int(r.get("fetched_at_ms") or 0),
                       reverse=True):
@@ -670,15 +721,17 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
             for fp in active_fps
             if (user_id, fp) in _withdrawal_check_log
         }
-        if active_checkpoint:
-            try:
-                watch_checkpoint.write_locked(user_id, active_checkpoint)
-            except Exception as exc:
-                audit_events.append({
-                    "kind": "WATCH_CHECKPOINT_WRITE_FAILED",
-                    "ts": phase_a["fetched_at_ms"],
-                    "error": str(exc)[:240],
-                })
+        # Codex r4 MINOR-1 — call write_locked unconditionally. An empty
+        # mapping deletes the file so stale checkpoint state can't survive
+        # after every active alert disappears.
+        try:
+            watch_checkpoint.write_locked(user_id, active_checkpoint)
+        except Exception as exc:
+            audit_events.append({
+                "kind": "WATCH_CHECKPOINT_WRITE_FAILED",
+                "ts": phase_a["fetched_at_ms"],
+                "error": str(exc)[:240],
+            })
         audit_events = [
             event for event in audit_events
             if event.get("fingerprint") in stored_fps
@@ -761,12 +814,16 @@ async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> 
             task = asyncio.create_task(run_scan(
                 user_id, scan_id, entry["queries"], entry["identity_fingerprint"],
                 resolve_model))
-        except Exception:
-            # Codex r3 MINOR-4 — don't leave a permanently-queued scan_status
-            # entry if task creation itself fails.
-            scan_status.update(scan_id, status="failed",
-                               error="task creation failed", finished=True)
-            raise
+        except Exception as task_exc:
+            # Codex r3 MINOR-4 + r4 MINOR-5 — don't leave a permanently-queued
+            # scan_status entry, and preserve the original task-creation error
+            # as __cause__ so the caller sees the real reason.
+            try:
+                scan_status.update(scan_id, status="failed",
+                                   error="task creation failed", finished=True)
+            except Exception:
+                pass
+            raise task_exc from None
         _active_tasks.add(task)
         task.add_done_callback(_active_tasks.discard)
         return {"status": "accepted", "scan_id": scan_id}

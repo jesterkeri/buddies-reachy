@@ -668,3 +668,157 @@ def test_phase_a_hot_cache_wins_over_stale_checkpoint(monkeypatch, tmp_path):
     assert watch_loop._withdrawal_check_log[("alice", "fp_a")] == 500
     # fp_b had no hot-cache entry so the seed value lands.
     assert watch_loop._withdrawal_check_log[("alice", "fp_b")] == 100
+
+    # Codex r4 MINOR-6 — verify SELECTION actually consults the merged
+    # view. fp_b at t=100 is older than fp_a at t=500, so fp_b should
+    # be polled first regardless of dict insertion order.
+    envelope = {"alerts": [
+        {"fingerprint": "fp_a", "status": "active"},
+        {"fingerprint": "fp_b", "status": "active"},
+    ]}
+    user_cache = {fp: ts for (uid, fp), ts in watch_loop._withdrawal_check_log.items()
+                  if uid == "alice"}
+    selected = watch_loop._select_withdrawal_checks(envelope, user_cache, 10_000)
+    assert selected[0]["fingerprint"] == "fp_b", \
+        "selection must pick the older hot-cache timestamp first"
+
+
+def _row_with_dep(eco, name, fp, primary_id, aliases=()):
+    return {
+        "fingerprint": fp, "ecosystem": eco, "dep_name": name,
+        "osv_primary_id": primary_id, "aliases": list(aliases),
+        "redirected_from": [], "status": "active",
+        "source_status": "available", "severity": "high",
+        "affected_instances": [{"version": "1.0",
+                                "repo_full_names": [f"o/{fp}"],
+                                "severity_per_instance": "high"}],
+        "merge_provenance": [], "evidence_revisions": [],
+        "raw_evidence": {}, "acked": False, "dismissed": False,
+        "detected_at_ms": 1, "updated_at_ms": 1,
+    }
+
+
+def test_go_modules_preserve_case_under_collision_merge():
+    """Codex r4 CRITICAL — Go module paths are case-sensitive. Two distinct
+    modules sharing an advisory alias must NOT collapse."""
+    rows = {
+        "fp_upper": _row_with_dep("gomod", "github.com/Owner/Repo",
+                                  "fp_upper", "CVE-X"),
+        "fp_lower": _row_with_dep("gomod", "github.com/owner/repo",
+                                  "fp_lower", "GHSA-X", aliases=["CVE-X"]),
+    }
+    merged, audit = watch_loop._merge_existing_collisions(rows)
+    assert set(merged.keys()) == {"fp_upper", "fp_lower"}
+    assert audit == []
+
+
+def test_pep503_normalization_merges_zope_interface():
+    """Codex r4 CRITICAL — true PEP 503 equivalence collapses [-_.]+."""
+    rows = {
+        "fp_dot": _row_with_dep("pypi", "zope.interface", "fp_dot",
+                                "GHSA-X"),
+        "fp_dash": _row_with_dep("pypi", "zope-interface", "fp_dash",
+                                 "CVE-X", aliases=["GHSA-X"]),
+    }
+    merged, audit = watch_loop._merge_existing_collisions(rows)
+    assert len(merged) == 1
+    assert any(e.get("kind") == "ALERT_ALIAS_COLLISION_MERGED" for e in audit)
+
+
+def test_normalize_dep_name_rules():
+    norm = watch_loop._normalize_dep_name
+    assert norm("PyPI", "Zope.Interface") == "zope-interface"
+    assert norm("pypi", "zope_interface") == "zope-interface"
+    assert norm("npm", "LoDash") == "lodash"
+    assert norm("gomod", "github.com/Owner/Repo") == "github.com/Owner/Repo"
+    assert norm("crates", "Foo-Bar") == "Foo-Bar"
+
+
+def test_phase_b_clears_stale_checkpoint_when_no_active_alerts(monkeypatch, tmp_path):
+    """Codex r4 MINOR-1 — when no active alerts remain after a scan, the
+    checkpoint file must be deleted, not silently retained."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    fake = install_storage(monkeypatch)
+    watch_loop._withdrawal_check_log.clear()
+    monkeypatch.setattr(watch_subscriptions, "is_denied", lambda uid: False)
+    monkeypatch.setattr(watch_subscriptions, "read",
+                        lambda uid: {"opted_in": True,
+                                     "last_consented_fingerprint": "fp",
+                                     "consented_private_deps": []})
+    monkeypatch.setattr(watch_subscriptions, "profile_queries",
+                        lambda profile: [])
+    monkeypatch.setattr(watch_subscriptions, "identity_fingerprint",
+                        lambda queries: "fp")
+    import tech_profile as tp
+    monkeypatch.setattr(tp, "read_profile", lambda uid: {})
+
+    # Pre-seed a checkpoint to simulate a prior scan's leftover state.
+    watch_checkpoint.write_locked("alice", {"fp_old": 100})
+    path = watch_checkpoint._checkpoint_path("alice")
+    assert path.exists()
+
+    # Run a phase B with no candidates AND an empty starting envelope.
+    # The alerts blob commit + reconciliation produce no active alerts;
+    # the checkpoint write must therefore CLEAR the file.
+    with __import__("tech_profile")._profile_lock:
+        alerts.commit_locked("alice", alerts._empty("alice"), "seed")
+    phase_a = {
+        "fetched_at_ms": 5_000,
+        "query_results": [],
+        "successful": set(),
+        "candidates": [],
+        "withdrawals": {},
+        "checkpoint": {},
+    }
+    watch_loop._phase_b_sync("alice", "scanZ", "fp", phase_a)
+    assert not path.exists(), \
+        "phase B with no active alerts must clear the stale checkpoint file"
+
+
+def test_opt_out_purges_local_checkpoint_and_hot_cache(monkeypatch, tmp_path):
+    """Codex r4 MINOR-2 — durable opt-out must wipe local watch state so
+    re-opt-in starts cold."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    fake = install_storage(monkeypatch)
+    # Seed the hot cache + checkpoint file.
+    watch_loop._withdrawal_check_log[("alice", "fp_a")] = 100
+    watch_checkpoint.write_locked("alice", {"fp_a": 100})
+    path = watch_checkpoint._checkpoint_path("alice")
+    assert path.exists()
+
+    watch_subscriptions.durable_opt_out("alice")
+    assert ("alice", "fp_a") not in watch_loop._withdrawal_check_log
+    assert not path.exists()
+
+
+def test_merge_does_not_duplicate_current_evidence_in_revisions():
+    """Codex r4 MINOR-4 — if revisions already contain a copy of what
+    becomes the winner's current raw_evidence, it must not appear in both
+    places."""
+    pre_existing_revision = {"fetched_at_ms": 5,
+                             "raw_evidence": {"advisory_summary": "BODY"}}
+    winner = {
+        "fingerprint": "fp_w", "osv_primary_id": "GHSA-X",
+        "ecosystem": "npm", "dep_name": "lodash",
+        "aliases": [], "redirected_from": [],
+        "status": "active", "source_status": "available",
+        "severity": "high",
+        "affected_instances": [], "merge_provenance": [],
+        "evidence_revisions": [pre_existing_revision],
+        "raw_evidence": {"advisory_summary": "OLDER"},
+        "acked": False, "dismissed": False,
+        "detected_at_ms": 1, "updated_at_ms": 1,
+    }
+    loser = dict(winner, fingerprint="fp_l", osv_primary_id="CVE-X",
+                 aliases=["GHSA-X"], updated_at_ms=10,
+                 raw_evidence={"advisory_summary": "BODY"})
+    merged = watch_loop._merge_winner_with_loser(dict(winner), loser)
+    # Loser becomes current evidence (newer updated_at_ms).
+    assert merged["raw_evidence"]["advisory_summary"] == "BODY"
+    # The pre-existing revision matching the new current evidence must NOT
+    # also appear in revisions — dedup against current signature.
+    summaries = [(rev.get("raw_evidence") or {}).get("advisory_summary")
+                 for rev in merged.get("evidence_revisions") or []]
+    assert summaries.count("BODY") == 0
+    # The displaced OLDER evidence must still be in revisions.
+    assert "OLDER" in summaries

@@ -142,6 +142,15 @@ def durable_opt_out(user_id: str) -> dict:
     with _deny_lock:
         _opt_out_deny_latch.discard(user_id)
     invalidate_tokens(user_id)
+    # Codex r4 MINOR-2 — clear the local checkpoint file + hot-cache entries
+    # so re-opting in later doesn't reuse stale withdrawal scheduling
+    # timestamps. Deferred import avoids the watch_loop → watch_subscriptions
+    # cycle.
+    try:
+        import watch_loop
+        watch_loop.purge_user_state(user_id)
+    except Exception:
+        pass
     return result | {"opted_in": False}
 
 
