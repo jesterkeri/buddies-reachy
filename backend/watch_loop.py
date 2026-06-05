@@ -1,0 +1,518 @@
+"""Two-phase OSV scan coordinator for P2.3."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import time
+import uuid
+
+import alerts
+import channel
+import scan_status
+import tech_profile
+import triggers
+import watch_subscriptions
+from watch_sources import osv
+
+_STRIPED_LOCKS = [asyncio.Lock() for _ in range(64)]
+_in_flight_lock = asyncio.Lock()
+_in_flight_scans: set[str] = set()
+_active_tasks: set[asyncio.Task] = set()
+_withdrawal_check_log: dict[str, int] = {}
+
+_SEVERITY_RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+class ScanAlreadyRunning(Exception):
+    pass
+
+
+class ScanConsentDrift(Exception):
+    pass
+
+
+def user_lock(user_id: str) -> asyncio.Lock:
+    digest = hashlib.sha256(user_id.encode()).digest()
+    return _STRIPED_LOCKS[int.from_bytes(digest[:4], "big") % len(_STRIPED_LOCKS)]
+
+
+def _severity(vuln: dict) -> tuple[str, str]:
+    vectors = []
+    for affected in vuln.get("affected") or []:
+        vectors.extend(affected.get("severity") or [])
+    vectors.extend(vuln.get("severity") or [])
+    textual = [
+        str((vuln.get("database_specific") or {}).get("severity") or "").lower()
+    ]
+    for affected in vuln.get("affected") or []:
+        textual.append(str(
+            (affected.get("ecosystem_specific") or {}).get("severity") or "").lower())
+    vector = ""
+    score = 0.0
+    for row in vectors:
+        text = str(row.get("score") or "")
+        vector = vector or text
+        try:
+            if text.upper().startswith("CVSS:"):
+                import cvss
+                for class_name in ("CVSS4", "CVSS3", "CVSS2"):
+                    cls = getattr(cvss, class_name, None)
+                    if cls is None:
+                        continue
+                    try:
+                        score = max(score, float(cls(text).scores()[0]))
+                        break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+    text_scores = {
+        "critical": 9, "high": 7, "medium": 4, "moderate": 4, "low": 0.1,
+    }
+    for label in textual:
+        if label in text_scores:
+            score = max(score, text_scores[label])
+    if score >= 9:
+        return "critical", vector
+    if score >= 7:
+        return "high", vector
+    if score >= 4:
+        return "medium", vector
+    if score > 0:
+        return "low", vector
+    return "unknown", vector
+
+
+def _fingerprint(vuln: dict, query: dict) -> str:
+    raw = "|".join((str(vuln.get("id") or ""), query["identity"]))
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def _normalize_alert(vuln: dict, query: dict, fetched_at_ms: int) -> dict:
+    severity, vector = _severity(vuln)
+    affected = vuln.get("affected") or []
+    ranges = []
+    for row in affected[:20]:
+        candidate = {
+            "package": row.get("package") or {},
+            "ranges": row.get("ranges") or [],
+            "versions": row.get("versions") or [],
+        }
+        if len(json.dumps(ranges + [candidate], separators=(",", ":"))) > 8192:
+            break
+        ranges.append(candidate)
+    fingerprint = _fingerprint(vuln, query)
+    return {
+        "id": fingerprint,
+        "fingerprint": fingerprint,
+        "osv_primary_id": vuln["id"],
+        "aliases": sorted(set(vuln.get("aliases") or []))[:256],
+        "ecosystem": query["ecosystem"],
+        "dep_name": query["name"],
+        "status": "active",
+        "source_status": "available",
+        "severity": severity,
+        "detected_at_ms": fetched_at_ms,
+        "updated_at_ms": fetched_at_ms,
+        "last_withdrawal_checked_at_ms": fetched_at_ms,
+        "acked": False,
+        "dismissed": False,
+        "affected_instances": [{
+            "version": query["version"],
+            "repo_full_names": query.get("repo_full_names") or [],
+            "last_seen_ms": fetched_at_ms,
+            "stale": False,
+            "severity_per_instance": severity,
+        }],
+        "source_url": osv.source_url(vuln["id"]),
+        "raw_evidence": {
+            "advisory_summary": str(vuln.get("summary") or vuln.get("details") or "")[:4096],
+            "affected_ranges": ranges,
+            "range_count": len(affected),
+            "severity_vector": vector,
+            "modified": vuln.get("modified"),
+        },
+        "evidence_revisions": [],
+        "merge_provenance": [{
+            "osv_primary_id": vuln["id"],
+            "first_seen_ms": fetched_at_ms,
+            "merged_at_ms": fetched_at_ms,
+        }],
+        "redirected_from": [],
+    }
+
+
+def _evidence_signature(row: dict) -> str:
+    payload = {
+        "osv_primary_id": row.get("osv_primary_id"),
+        "aliases": sorted(row.get("aliases") or []),
+        "ecosystem": row.get("ecosystem"),
+        "dep_name": row.get("dep_name"),
+        "severity": row.get("severity"),
+        "source_status": row.get("source_status"),
+        "source_url": row.get("source_url"),
+        "raw_evidence": row.get("raw_evidence") or {},
+        "affected_instances": sorted(({
+            "version": item.get("version"),
+            "repo_full_names": sorted(item.get("repo_full_names") or []),
+            "stale": bool(item.get("stale")),
+            "severity_per_instance": item.get("severity_per_instance"),
+        } for item in row.get("affected_instances") or []),
+            key=lambda item: str(item.get("version") or "")),
+    }
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _merge_alert(existing: dict, candidate: dict) -> tuple[dict, bool, bool]:
+    if existing.get("status") == "withdrawn":
+        return existing, False, False
+    old_severity = str(existing.get("severity") or "unknown")
+    reopened = existing.get("status") == "resolved"
+    user_state = {
+        key: existing.get(key) for key in
+        ("acked", "acked_at_ms", "dismissed", "dismissed_at_ms")
+    }
+    merged = dict(existing)
+    by_version = {
+        row.get("version"): dict(row)
+        for row in existing.get("affected_instances") or []
+    }
+    for row in candidate.get("affected_instances") or []:
+        by_version[row.get("version")] = row
+    merged.update(candidate)
+    merged["detected_at_ms"] = existing.get("detected_at_ms") or candidate["detected_at_ms"]
+    merged["affected_instances"] = list(by_version.values())
+    merged["severity"] = max(
+        (str(row.get("severity_per_instance") or "unknown")
+         for row in merged["affected_instances"]),
+        key=lambda value: _SEVERITY_RANK.get(value, 0),
+        default="unknown",
+    )
+    merged["aliases"] = sorted(set((existing.get("aliases") or []) +
+                                   (candidate.get("aliases") or [])))[:256]
+    merged["redirected_from"] = sorted(set(
+        (existing.get("redirected_from") or []) +
+        (candidate.get("redirected_from") or [])))
+    changed = _evidence_signature(existing) != _evidence_signature(merged)
+    if not changed and not reopened:
+        return existing, False, False
+    revisions = list(existing.get("evidence_revisions") or [])
+    if changed and existing.get("raw_evidence"):
+        revisions.append({
+            "fetched_at_ms": int(existing.get("updated_at_ms") or 0),
+            "raw_evidence": existing.get("raw_evidence"),
+        })
+    merged["evidence_revisions"] = revisions[-8:]
+    if reopened:
+        merged["reopened_at_ms"] = candidate["updated_at_ms"]
+        merged["reopen_count"] = int(existing.get("reopen_count") or 0) + 1
+    escalated = _SEVERITY_RANK.get(candidate["severity"], 0) > _SEVERITY_RANK.get(old_severity, 0)
+    if reopened or escalated:
+        merged["acked"] = False
+        merged["dismissed"] = False
+    else:
+        merged.update(user_state)
+    provenance = {
+        str(row.get("osv_primary_id") or ""): dict(row)
+        for row in existing.get("merge_provenance") or []
+        if row.get("osv_primary_id")
+    }
+    for row in candidate.get("merge_provenance") or []:
+        advisory_id = str(row.get("osv_primary_id") or "")
+        if not advisory_id:
+            continue
+        prior = provenance.get(advisory_id)
+        if prior:
+            row = dict(row)
+            row["first_seen_ms"] = prior.get("first_seen_ms") or row.get("first_seen_ms")
+        provenance[advisory_id] = dict(row)
+    merged["merge_provenance"] = list(provenance.values())[-32:]
+    return merged, changed, reopened or escalated
+
+
+def _select_withdrawal_checks(envelope: dict, now_ms: int) -> list[dict]:
+    active = [row for row in envelope.get("alerts") or []
+              if row.get("status") == "active"]
+    active.sort(key=lambda row: int(
+        _withdrawal_check_log.get(row.get("fingerprint"),
+                                  row.get("last_withdrawal_checked_at_ms") or 0)))
+    old = [row for row in active
+           if now_ms - int(row.get("last_withdrawal_checked_at_ms") or now_ms) > 7 * 86_400_000]
+    selected = old[:5]
+    seen = {row.get("fingerprint") for row in selected}
+    selected.extend(row for row in active if row.get("fingerprint") not in seen)
+    return selected[:25]
+
+
+def _phase_a(user_id: str, frozen_queries: list[dict]) -> dict:
+    fetched_at = alerts.now_ms()
+    current = alerts.read(user_id)
+    query_results = osv.query_batch(frozen_queries)
+    candidates = []
+    successful = set()
+    for result in query_results:
+        query = result["query"]
+        triple = (query["identity"], query["version"])
+        if result["status"] == "SUCCESS":
+            successful.add(triple)
+        for vuln in result.get("vulns") or []:
+            if not vuln.get("withdrawn"):
+                candidates.append(_normalize_alert(vuln, query, fetched_at))
+    withdrawals = {}
+    for row in _select_withdrawal_checks(current, fetched_at):
+        advisory_id = str(row.get("osv_primary_id") or "")
+        if advisory_id:
+            withdrawals[row["fingerprint"]] = osv.fetch_for_withdrawal_check(advisory_id)
+    return {
+        "fetched_at_ms": fetched_at,
+        "query_results": query_results,
+        "successful": successful,
+        "candidates": candidates,
+        "withdrawals": withdrawals,
+    }
+
+
+def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
+                  phase_a: dict) -> dict:
+    audit_events = []
+    with tech_profile._profile_lock:
+        profile = tech_profile.read_profile(user_id)
+        queries = watch_subscriptions.profile_queries(profile)
+        sub = watch_subscriptions.read(user_id)
+        if (watch_subscriptions.is_denied(user_id) or not sub.get("opted_in")):
+            return {"status": "opted_out", "new_critical": 0, "audit_events": []}
+        if watch_subscriptions.identity_fingerprint(queries) != expected_identity_fp:
+            return {"status": "consent_drift", "new_critical": 0, "audit_events": []}
+
+        envelope = alerts.read(user_id)
+        envelope, pruned = alerts.prune(envelope, at_ms=phase_a["fetched_at_ms"])
+        rows = {row["fingerprint"]: row for row in envelope.get("alerts") or []}
+        pruned_set = set((envelope.get("pruned_fingerprints") or {}).keys())
+        critical_to_surface: set[str] = set()
+        for candidate in phase_a["candidates"]:
+            fp = candidate["fingerprint"]
+            candidate_ids = set(candidate.get("aliases") or []) | {
+                str(candidate.get("osv_primary_id") or "")}
+            for existing_fp, existing in rows.items():
+                existing_ids = set(existing.get("aliases") or []) | {
+                    str(existing.get("osv_primary_id") or "")}
+                if (existing.get("ecosystem") == candidate.get("ecosystem")
+                        and existing.get("dep_name") == candidate.get("dep_name")
+                        and candidate_ids & existing_ids):
+                    if existing_fp != fp:
+                        candidate["redirected_from"] = sorted(set(
+                            (candidate.get("redirected_from") or []) + [fp]))
+                    candidate["fingerprint"] = existing_fp
+                    candidate["id"] = existing_fp
+                    fp = existing_fp
+                    break
+            if fp in pruned_set:
+                continue
+            prior = rows.get(fp)
+            if prior:
+                merged, changed, resurfaced = _merge_alert(prior, candidate)
+                rows[fp] = merged
+                if changed:
+                    audit_events.append({"kind": "ALERT_UPDATED", "fingerprint": fp,
+                                         "ts": phase_a["fetched_at_ms"]})
+                if resurfaced and merged["severity"] == "critical":
+                    critical_to_surface.add(fp)
+            else:
+                rows[fp] = candidate
+                audit_events.append({"kind": "ALERT_CREATED", "fingerprint": fp,
+                                     "ts": phase_a["fetched_at_ms"]})
+                if candidate["severity"] == "critical":
+                    critical_to_surface.add(fp)
+
+        successful = phase_a["successful"]
+        seen = {candidate["fingerprint"] for candidate in phase_a["candidates"]}
+        for fp, row in list(rows.items()):
+            # A conclusive OSV result for one exact dependency version may remove
+            # that version while another version remains affected. Reconcile at
+            # affected-instance granularity before deciding alert lifecycle.
+            kept_instances = []
+            for instance in row.get("affected_instances") or []:
+                triple = (
+                    f"{row.get('ecosystem')}:{row.get('dep_name')}".lower(),
+                    instance.get("version"),
+                )
+                candidate_has_instance = any(
+                    candidate.get("fingerprint") == fp
+                    and any(i.get("version") == instance.get("version")
+                            for i in candidate.get("affected_instances") or [])
+                    for candidate in phase_a["candidates"]
+                )
+                if triple in successful and not candidate_has_instance:
+                    continue
+                kept_instances.append(instance)
+            row["affected_instances"] = kept_instances
+            row["severity"] = max(
+                (str(instance.get("severity_per_instance") or "unknown")
+                 for instance in kept_instances),
+                key=lambda value: _SEVERITY_RANK.get(value, 0),
+                default="unknown",
+            )
+            triple_rows = {
+                (f"{row.get('ecosystem')}:{row.get('dep_name')}".lower(),
+                 instance.get("version"))
+                for instance in row.get("affected_instances") or []
+            }
+            if row.get("status") == "active" and not kept_instances and fp not in seen:
+                row["status"] = "resolved"
+                row["resolved_at_ms"] = phase_a["fetched_at_ms"]
+                audit_events.append({"kind": "ALERT_RESOLVED", "fingerprint": fp,
+                                     "ts": phase_a["fetched_at_ms"]})
+
+        for fp, result in phase_a["withdrawals"].items():
+            row = rows.get(fp)
+            if not row:
+                continue
+            _withdrawal_check_log[fp] = phase_a["fetched_at_ms"]
+            if result.get("status") == "SUCCESS":
+                prior_source = row.get("source_status")
+                row["source_status"] = "available"
+                if (result.get("vuln") or {}).get("withdrawn"):
+                    row["status"] = "withdrawn"
+                    row["withdrawn_at_ms"] = phase_a["fetched_at_ms"]
+                    audit_events.append({"kind": "ALERT_WITHDRAWN", "fingerprint": fp,
+                                         "ts": phase_a["fetched_at_ms"]})
+                elif prior_source != "available":
+                    audit_events.append({"kind": "ALERT_SOURCE_AVAILABLE",
+                                         "fingerprint": fp,
+                                         "ts": phase_a["fetched_at_ms"]})
+            elif result.get("status") == "MISSING":
+                row["source_status"] = "missing"
+            else:
+                row["source_status"] = "check_incomplete"
+
+        envelope["alerts"] = [alerts._cap_alert(row) for row in rows.values()]
+        envelope["incomplete_capacity_dropped_recent"] = 0
+        try:
+            commit = alerts.commit_locked(user_id, envelope, f"scan-{scan_id}")
+        except ValueError:
+            # Preserve all existing alerts. Drop only newly discovered rows until it fits.
+            old_fps = {row["fingerprint"] for row in alerts.read(user_id).get("alerts") or []}
+            envelope["alerts"] = [row for row in envelope["alerts"]
+                                  if row["fingerprint"] in old_fps]
+            envelope["incomplete_capacity_dropped_recent"] = len(rows) - len(envelope["alerts"])
+            commit = alerts.commit_locked(user_id, envelope, f"scan-{scan_id}-bounded")
+        stored_fps = {row["fingerprint"] for row in envelope["alerts"]}
+        audit_events = [
+            event for event in audit_events
+            if event.get("fingerprint") in stored_fps
+            or event.get("kind") not in {"ALERT_CREATED", "ALERT_UPDATED"}
+        ]
+        status_counts: dict[str, int] = {}
+        for query_result in phase_a["query_results"]:
+            status = str(query_result.get("status") or "UNKNOWN")
+            status_counts[status] = status_counts.get(status, 0) + 1
+        return {
+            "status": "completed",
+            "new_critical": len(critical_to_surface & stored_fps),
+            "alerts_total": len(envelope["alerts"]),
+            "pruned": len(pruned),
+            "commit": commit,
+            "query_status_counts": status_counts,
+            "audit_events": audit_events,
+        }
+
+
+async def run_scan(user_id: str, scan_id: str, frozen_queries: list[dict],
+                   expected_identity_fp: str, resolve_model) -> dict:
+    scan_status.update(scan_id, status="running", started=True)
+    try:
+        sub = await asyncio.to_thread(watch_subscriptions.read, user_id)
+        if watch_subscriptions.is_denied(user_id) or not sub.get("opted_in"):
+            result = {"status": "opted_out"}
+        elif sub.get("last_consented_fingerprint") != expected_identity_fp:
+            # Scheduled scans must stop before outbound OSV calls when a new
+            # dependency identity appeared since the user's consent.
+            result = {"status": "consent_drift"}
+        else:
+            private_opt_ins = set(sub.get("consented_private_deps") or [])
+            allowed = [q for q in frozen_queries
+                       if not q.get("likely_private") or q["identity"] in private_opt_ins]
+            phase_a = await asyncio.to_thread(_phase_a, user_id, allowed)
+            async with user_lock(user_id):
+                result = await asyncio.to_thread(
+                    _phase_b_sync, user_id, scan_id, expected_identity_fp, phase_a)
+            await asyncio.to_thread(alerts.append_audit, user_id,
+                                    result.pop("audit_events", []))
+            if result.get("new_critical", 0):
+                msg = channel.publish(
+                    "Hawk", "Team",
+                    f"CRITICAL: {result['new_critical']} new OSV advisories require review in the ALERTS tab.")
+                await triggers.evaluate(msg, resolve_model)
+        scan_status.update(scan_id, status=result["status"], summary=result, finished=True)
+        return result
+    except Exception as exc:
+        scan_status.update(scan_id, status="failed", error=str(exc), finished=True)
+        return {"status": "failed", "error": str(exc)[:500]}
+    finally:
+        async with _in_flight_lock:
+            _in_flight_scans.discard(user_id)
+
+
+async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> dict:
+    entry = await asyncio.to_thread(
+        watch_subscriptions.consume_preview, user_id, preview_token)
+    sub = await asyncio.to_thread(watch_subscriptions.read, user_id)
+    if not sub.get("opted_in"):
+        raise ScanConsentDrift("OSV watch is not opted in")
+    if sub.get("last_consented_fingerprint") != entry["identity_fingerprint"]:
+        raise ScanConsentDrift("dependency identities changed since consent")
+    async with _in_flight_lock:
+        if user_id in _in_flight_scans:
+            raise ScanAlreadyRunning("a scan is already running for this user")
+        _in_flight_scans.add(user_id)
+    scan_id = f"scan-{uuid.uuid4().hex[:16]}"
+    scan_status.create(scan_id, user_id)
+    task = asyncio.create_task(run_scan(
+        user_id, scan_id, entry["queries"], entry["identity_fingerprint"],
+        resolve_model))
+    _active_tasks.add(task)
+    task.add_done_callback(_active_tasks.discard)
+    return {"status": "accepted", "scan_id": scan_id}
+
+
+async def scheduled_loop(stop: asyncio.Event, resolve_model) -> None:
+    if os.environ.get("BUDDIES_AUTONOMOUS", "0") != "1":
+        return
+    while not stop.is_set():
+        for user_id in await asyncio.to_thread(watch_subscriptions.opted_in_user_ids):
+            if stop.is_set():
+                return
+            try:
+                preview = await asyncio.to_thread(watch_subscriptions.preview, user_id)
+                token_entry = await asyncio.to_thread(
+                    watch_subscriptions.consume_preview, user_id, preview["preview_token"])
+                # Scheduled scans use the same frozen preview contract, but do not
+                # consume a user's manual preview token.
+                async with _in_flight_lock:
+                    if user_id in _in_flight_scans:
+                        continue
+                    _in_flight_scans.add(user_id)
+                scan_id = f"scan-{uuid.uuid4().hex[:16]}"
+                scan_status.create(scan_id, user_id)
+                task = asyncio.create_task(run_scan(
+                    user_id, scan_id, token_entry["queries"],
+                    token_entry["identity_fingerprint"], resolve_model))
+                _active_tasks.add(task)
+                task.add_done_callback(_active_tasks.discard)
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=2 * 60 * 60)
+        except asyncio.TimeoutError:
+            pass
+
+
+def start_scheduler(stop: asyncio.Event, resolve_model) -> asyncio.Task:
+    task = asyncio.create_task(scheduled_loop(stop, resolve_model))
+    _active_tasks.add(task)
+    task.add_done_callback(_active_tasks.discard)
+    return task

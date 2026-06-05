@@ -13,6 +13,7 @@ const tabs: { id: TabId; label: string; enabled: boolean }[] = [
   { id: 'tasks', label: 'MISSIONS', enabled: true },
   { id: 'activity', label: 'INTEL', enabled: true },
   { id: 'devinfo', label: 'DEV INFO', enabled: true },
+  { id: 'alerts', label: 'ALERTS', enabled: true },
   { id: 'receipts', label: '0G LEDGER', enabled: true },
   { id: 'settings', label: 'SETTINGS', enabled: true },
   // DEV INFO (P2.2) shows the user's tech profile (P2.4), agent capability

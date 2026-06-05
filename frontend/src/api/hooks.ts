@@ -16,7 +16,7 @@ import {
   getAgentStates,
   getReceipts,
 } from './client';
-import { getUserEntityId, getAgentColor, type AgentInfo, type ChatMessage, type AgentState } from '../types';
+import { getUserEntityId, getAgentColor, type AgentInfo, type ChatMessage, type AgentState, type SecurityAlert } from '../types';
 import { buildRepoContext, buildPinnedFiles, buildDiff } from '../components/session/sessionProjectStore';
 import { registerSessionLifecycle, getSessionState } from '../components/session/sessionStore';
 
@@ -412,6 +412,96 @@ export async function getDevNewsPreview(): Promise<DevNewsPreview> {
   const res = await fetch(`/api/dev-news/preview?${qs}`);
   if (!res.ok) throw new Error(`dev-news preview failed: HTTP ${res.status}`);
   return res.json();
+}
+
+export interface AlertPreviewQuery {
+  ecosystem: string;
+  name: string;
+  version: string;
+  identity: string;
+  repo_full_names: string[];
+  likely_private: boolean;
+}
+
+export interface AlertPreview {
+  queries: AlertPreviewQuery[];
+  preview_token: string;
+  identity_fingerprint: string;
+  expires_in_seconds: number;
+  opted_in: boolean;
+  consented_private_deps: string[];
+}
+
+export interface AlertScanStatus {
+  scan_id: string;
+  status: string;
+  summary?: Record<string, unknown>;
+  error?: string;
+}
+
+const alertUserQs = () => new URLSearchParams({ user_id: getUserEntityId() }).toString();
+
+async function alertJson(res: Response) {
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `alerts request failed: HTTP ${res.status}`);
+  return body;
+}
+
+export async function getAlertPreview(): Promise<AlertPreview> {
+  return alertJson(await fetch(`/api/alerts/preview?${alertUserQs()}`));
+}
+
+export async function setAlertConsent(opts: {
+  optedIn: boolean;
+  previewToken?: string;
+  privateDeps?: string[];
+}) {
+  return alertJson(await fetch('/api/alerts/consent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      user_id: getUserEntityId(),
+      opted_in: opts.optedIn,
+      preview_token: opts.previewToken,
+      consented_private_deps: opts.privateDeps || [],
+    }),
+  }));
+}
+
+export async function startAlertScan(previewToken: string): Promise<{ scan_id: string }> {
+  return alertJson(await fetch('/api/alerts/scan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: getUserEntityId(), preview_token: previewToken }),
+  }));
+}
+
+export async function getAlertScanStatus(scanId: string): Promise<AlertScanStatus> {
+  return alertJson(await fetch(`/api/alerts/scan/${encodeURIComponent(scanId)}`));
+}
+
+export async function getAlerts(filter: 'active' | 'history' | 'all' = 'active'):
+Promise<{ alerts: SecurityAlert[]; incomplete_capacity_dropped_recent: number; storage_error?: string; scan?: AlertScanStatus }> {
+  const qs = new URLSearchParams({ user_id: getUserEntityId(), filter }).toString();
+  return alertJson(await fetch(`/api/alerts?${qs}`));
+}
+
+export async function acknowledgeAlert(alertId: string) {
+  return alertJson(await fetch(`/api/alerts/${encodeURIComponent(alertId)}/ack?${alertUserQs()}`, {
+    method: 'POST',
+  }));
+}
+
+export async function dismissAlert(alertId: string) {
+  return alertJson(await fetch(`/api/alerts/${encodeURIComponent(alertId)}?${alertUserQs()}`, {
+    method: 'DELETE',
+  }));
+}
+
+export async function getAlertSources(): Promise<{ sources: Record<string, {
+  available: boolean; last_attempt: number; last_success?: number; last_error?: string;
+}> }> {
+  return alertJson(await fetch('/api/alerts/sources'));
 }
 
 export function useMessages(viewingSessionId?: string) {

@@ -33,7 +33,41 @@ export interface AgentState {
   lastUpdated: number;
 }
 
-export type TabId = 'chat' | 'office' | 'tasks' | 'activity' | 'session' | 'connect' | 'receipts' | 'settings' | 'devinfo';
+export interface AlertAffectedInstance {
+  version: string;
+  repo_full_names: string[];
+  stale: boolean;
+  severity_per_instance: string;
+}
+
+export interface AlertEvidenceRevision {
+  fetched_at_ms: number;
+  raw_evidence: Record<string, unknown>;
+}
+
+export interface SecurityAlert {
+  id: string;
+  fingerprint: string;
+  osv_primary_id: string;
+  aliases: string[];
+  ecosystem: string;
+  dep_name: string;
+  status: 'active' | 'resolved' | 'withdrawn';
+  source_status: 'available' | 'missing' | 'check_incomplete';
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'unknown';
+  source_url: string;
+  acked: boolean;
+  dismissed: boolean;
+  affected_instances: AlertAffectedInstance[];
+  evidence_revisions: AlertEvidenceRevision[];
+  raw_evidence: {
+    advisory_summary?: string;
+    range_count?: number;
+    severity_vector?: string;
+  };
+}
+
+export type TabId = 'chat' | 'office' | 'tasks' | 'activity' | 'session' | 'connect' | 'receipts' | 'settings' | 'devinfo' | 'alerts';
 
 export function getAgentColor(name: string): string {
   return AGENT_COLORS[name] || '#64748b';

@@ -12,6 +12,7 @@ import SettingsTab from '../settings/SettingsTab';
 import DevInfoTab from '../devinfo/DevInfoTab';
 import WarRoomTimeline from '../warroom/WarRoomTimeline';
 import ReceiptTrail from '../receipts/ReceiptTrail';
+import AlertsTab from '../alerts/AlertsTab';
 
 export default function Dashboard() {
   const [activeTab, setActiveTab] = useState<TabId>('chat');
@@ -51,6 +52,7 @@ export default function Dashboard() {
             {activeTab === 'connect' && <SettingsPage />}
             {activeTab === 'receipts' && <ReceiptTrail />}
             {activeTab === 'devinfo' && <DevInfoTab />}
+            {activeTab === 'alerts' && <AlertsTab />}
             {activeTab === 'settings' && <SettingsTab />}
           </div>
 

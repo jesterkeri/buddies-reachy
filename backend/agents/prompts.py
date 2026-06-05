@@ -96,3 +96,9 @@ SYSTEM_PROMPTS = {
 }
 
 AGENT_NAMES = ["Chief", "Hawk", "Radar", "Bounty Hunter", "Buddy"]
+
+
+def alerts_block(user_id: str) -> str:
+    """Lazy wrapper avoids importing persistence while prompt constants load."""
+    import alerts
+    return alerts.alerts_block(user_id)

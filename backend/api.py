@@ -37,6 +37,10 @@ import storage_client
 import summarizer
 import tech_profile
 import dev_news
+import alerts
+import scan_status
+import watch_loop
+import watch_subscriptions
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -191,6 +195,13 @@ async def send_message(sid: str, req: Request):
             tp_block = (ACTIVE_SESSIONS.get(sid) or {}).get("tech_profile") or ""
             if tp_block:
                 augmented = f"{tp_block}\n\n---\n\n{augmented}"
+            try:
+                alert_block = await asyncio.to_thread(
+                    alerts.alerts_block, session["userId"])
+                if alert_block:
+                    augmented = f"{alert_block}\n\n---\n\n{augmented}"
+            except Exception as e:
+                print(f"[alerts] prompt block skipped: {e}")
 
         # Connected-repo context — ONLY the two code-facing agents get it. The
         # repo connection is REAL (the user connected it), but the CONTENT
@@ -416,6 +427,7 @@ _ALLOWED_ORIGINS = {
 # A 400-dep snapshot with reasonable string sizes fits in ~80KB; 256KB leaves
 # generous headroom but blocks a memory-thrash payload before JSON parsing.
 _MAX_TECH_PROFILE_BODY = 256 * 1024
+_MAX_ALERTS_BODY = 64 * 1024
 
 
 def _check_same_origin(req: Request) -> str | None:
@@ -608,6 +620,182 @@ async def dev_news_get(req: Request, user_id: str = "", refresh: str = "",
     return payload
 
 
+async def _alerts_json_body(req: Request):
+    try:
+        raw = await _read_body_capped(req, _MAX_ALERTS_BODY)
+    except _BodyTooLarge as exc:
+        return JSONResponse(status_code=413, content={"error": str(exc)})
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return JSONResponse(status_code=400, content={"error": f"invalid JSON: {exc}"})
+    return body if isinstance(body, dict) else JSONResponse(
+        status_code=400, content={"error": "body must be a JSON object"})
+
+
+def _alerts_validate_user(user_id: str):
+    if not user_id:
+        return JSONResponse(status_code=400, content={"error": "user_id required"})
+    try:
+        memory._validate_id(user_id, kind="user_id")
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    return None
+
+
+@core_app.get("/api/alerts/preview")
+async def alerts_preview(req: Request, user_id: str = ""):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    if invalid := _alerts_validate_user(user_id):
+        return invalid
+    return await asyncio.to_thread(watch_subscriptions.preview, user_id)
+
+
+@core_app.post("/api/alerts/consent")
+async def alerts_consent(req: Request):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    body = await _alerts_json_body(req)
+    if isinstance(body, JSONResponse):
+        return body
+    user_id = str(body.get("user_id") or "").strip()
+    if invalid := _alerts_validate_user(user_id):
+        return invalid
+    async with watch_loop.user_lock(user_id):
+        if body.get("opted_in") is not True:
+            try:
+                return await asyncio.to_thread(
+                    watch_subscriptions.durable_opt_out, user_id)
+            except watch_subscriptions.DurableOptOutFailed as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": str(exc), "code": "opt_out_not_durable",
+                             "deny_latched": True})
+        try:
+            entry = await asyncio.to_thread(
+                watch_subscriptions.consume_preview, user_id,
+                str(body.get("preview_token") or ""))
+        except (watch_subscriptions.PreviewTokenInvalid,
+                watch_subscriptions.PreviewStale) as exc:
+            return JSONResponse(status_code=409, content={
+                "error": str(exc), "code": "preview_stale"})
+        private = {q["identity"] for q in entry["queries"] if q.get("likely_private")}
+        requested = {str(v).lower() for v in body.get("consented_private_deps") or []
+                     if isinstance(v, str)}
+        try:
+            return await asyncio.to_thread(
+                watch_subscriptions.write_opt_in, user_id,
+                fingerprint=entry["identity_fingerprint"],
+                private_opt_ins=sorted(private & requested))
+        except watch_subscriptions.PreviewStale as exc:
+            return JSONResponse(status_code=409, content={
+                "error": str(exc), "code": "preview_stale"})
+
+
+@core_app.post("/api/alerts/scan")
+async def alerts_scan(req: Request):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    body = await _alerts_json_body(req)
+    if isinstance(body, JSONResponse):
+        return body
+    user_id = str(body.get("user_id") or "").strip()
+    if invalid := _alerts_validate_user(user_id):
+        return invalid
+    try:
+        result = await watch_loop.start_manual_scan(
+            user_id, str(body.get("preview_token") or ""), _model)
+    except (watch_subscriptions.PreviewTokenInvalid,
+            watch_subscriptions.PreviewStale,
+            watch_loop.ScanConsentDrift) as exc:
+        return JSONResponse(status_code=409, content={
+            "error": str(exc), "code": "preview_stale"})
+    except watch_loop.ScanAlreadyRunning as exc:
+        return JSONResponse(status_code=409, content={
+            "error": str(exc), "code": "scan_running"})
+    return JSONResponse(status_code=202, content=result)
+
+
+@core_app.get("/api/alerts/scan/{scan_id}")
+async def alerts_scan_status(req: Request, scan_id: str):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    try:
+        memory._validate_id(scan_id, kind="scan_id")
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    result = scan_status.get(scan_id)
+    return result if result else JSONResponse(
+        status_code=404, content={"error": "scan not found"})
+
+
+@core_app.get("/api/alerts")
+async def alerts_get(req: Request, user_id: str = "", filter: str = "active"):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    if invalid := _alerts_validate_user(user_id):
+        return invalid
+    rows = await asyncio.to_thread(alerts.list_alerts, user_id, filter)
+    envelope = await asyncio.to_thread(alerts.read, user_id)
+    return {
+        "alerts": rows,
+        "storage_error": envelope.get("_read_error"),
+        "incomplete_capacity_dropped_recent":
+            envelope.get("incomplete_capacity_dropped_recent") or 0,
+        "scan": scan_status.latest_for_user(user_id),
+    }
+
+
+@core_app.post("/api/alerts/{alert_id}/ack")
+async def alerts_ack(req: Request, alert_id: str, user_id: str = ""):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    if invalid := _alerts_validate_user(user_id):
+        return invalid
+    try:
+        memory._validate_id(alert_id, kind="alert_id")
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    try:
+        async with watch_loop.user_lock(user_id):
+            result = await asyncio.to_thread(
+                alerts.mutate_user_state, user_id, alert_id, "ack")
+        await asyncio.to_thread(alerts.append_audit, user_id, [{
+            "kind": "ALERT_ACKED", "fingerprint": alert_id, "ts": _now()}])
+        return result
+    except KeyError as exc:
+        return JSONResponse(status_code=404, content={"error": str(exc)})
+
+
+@core_app.delete("/api/alerts/{alert_id}")
+async def alerts_dismiss(req: Request, alert_id: str, user_id: str = ""):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    if invalid := _alerts_validate_user(user_id):
+        return invalid
+    try:
+        memory._validate_id(alert_id, kind="alert_id")
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    try:
+        async with watch_loop.user_lock(user_id):
+            result = await asyncio.to_thread(
+                alerts.mutate_user_state, user_id, alert_id, "dismiss")
+        await asyncio.to_thread(alerts.append_audit, user_id, [{
+            "kind": "ALERT_DISMISSED", "fingerprint": alert_id, "ts": _now()}])
+        return result
+    except KeyError as exc:
+        return JSONResponse(status_code=404, content={"error": str(exc)})
+
+
+@core_app.get("/api/alerts/sources")
+async def alerts_sources(req: Request):
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    return {"sources": scan_status.sources()}
+
+
 @core_app.get("/api/memory/sessions")
 async def memory_sessions(user_id: str = ""):
     """List the user's stored sessions in the 7-day recall window (for the
@@ -790,6 +978,13 @@ async def session_event(req: Request):
             except Exception as e:
                 print(f"[session] tech profile skipped: {e}")
 
+            try:
+                alert_block = await loop.run_in_executor(
+                    None, lambda: alerts.alerts_block(user_id))
+                ACTIVE_SESSIONS[session_id]["alerts"] = alert_block
+            except Exception as e:
+                print(f"[session] alerts block skipped: {e}")
+
     elif event == "end":
         if session_id and session_id in ACTIVE_SESSIONS:
             ACTIVE_SESSIONS[session_id]["ended_at"] = ended_at
@@ -896,6 +1091,7 @@ async def _start_autonomous():
     # P1.5 retry worker: re-finalize anything that fails after END, every 5 min
     # (boot recovery alone leaves a failed finalize stuck until restart).
     asyncio.create_task(_pending_retry_worker())
+    watch_loop.start_scheduler(_STOP, _model)
 
 
 async def run():
