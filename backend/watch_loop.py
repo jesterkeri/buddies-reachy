@@ -11,6 +11,7 @@ import uuid
 
 import alerts
 import channel
+import dep_identity
 import scan_status
 import tech_profile
 import triggers
@@ -34,48 +35,40 @@ _SEVERITY_RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _STATUS_RANK = {"active": 0, "resolved": 1, "withdrawn": 2}
 _MIN_WATCH_INTERVAL_SEC = 60
 
-_PEP503_RE = __import__("re").compile(r"[-_.]+")
+# Codex r5 CRITICAL — dep identity normalization lives in dep_identity so
+# every site (profile_queries, _fingerprint, _merge_existing_collisions,
+# candidate-loop alias check) shares one contract. Local re-exports keep
+# existing test imports working.
+_normalize_dep_name = dep_identity.normalize_dep_name
+_canonical_identity = dep_identity.canonical_identity
 
 
-def purge_user_state(user_id: str) -> None:
+def purge_user_state(user_id: str) -> tuple[int, str | None]:
     """Drop a user's hot-cache entries AND their on-disk checkpoint file.
-    Called from watch_subscriptions.durable_opt_out so re-opting in
-    doesn't reuse stale withdrawal scheduling timestamps (Codex r4 MINOR-2).
-    Safe to call on a never-seen user_id."""
-    keys = [key for key in list(_withdrawal_check_log.keys())
-            if key[0] == user_id]
-    for key in keys:
-        _withdrawal_check_log.pop(key, None)
-    try:
-        watch_checkpoint.write_locked(user_id, {})
-    except Exception:
-        # Best-effort — opt-out has already durably committed; checkpoint
-        # cleanup failure must not propagate.
-        pass
+    Called from watch_subscriptions.durable_opt_out so re-opting in doesn't
+    reuse stale withdrawal scheduling timestamps. Safe to call on a
+    never-seen user_id.
 
-
-def _normalize_dep_name(ecosystem: str, name: str) -> str:
-    """Ecosystem-aware dep_name normalization for collision grouping.
-
-    Codex r4 CRITICAL — a blanket lowercase merged distinct Go modules
-    such as github.com/Owner/Repo and github.com/owner/repo. The earlier
-    PyPI fix also missed PEP 503's `[-_.]+` collapse so zope.interface
-    and zope-interface stayed split.
-
-    Rules per ecosystem:
-      - PyPI: PEP 503 — lowercase, collapse [-_.]+ to a single hyphen.
-      - npm: lowercase (the registry is case-insensitive for lookups).
-      - Go: preserve case (module paths are case-sensitive).
-      - crates.io: preserve until registry semantics are confirmed.
-      - anything else: preserve.
+    Returns (entries_dropped, checkpoint_error). checkpoint_error is the
+    string form of any non-FileNotFoundError raised by the unlink, or None
+    on success. Caller is responsible for logging / auditing the error.
+    Codex r5 MINOR-1 + MINOR-2: hold _profile_lock around the checkpoint
+    write (the contract write_locked documents) and surface failures
+    instead of silently swallowing them.
     """
-    eco = (ecosystem or "").lower()
-    raw = name or ""
-    if eco == "pypi":
-        return _PEP503_RE.sub("-", raw.lower())
-    if eco == "npm":
-        return raw.lower()
-    return raw
+    entries_dropped = 0
+    checkpoint_error: str | None = None
+    with tech_profile._profile_lock:
+        keys = [key for key in list(_withdrawal_check_log.keys())
+                if key[0] == user_id]
+        for key in keys:
+            _withdrawal_check_log.pop(key, None)
+            entries_dropped += 1
+        try:
+            watch_checkpoint.write_locked(user_id, {})
+        except Exception as exc:
+            checkpoint_error = str(exc)[:240]
+    return entries_dropped, checkpoint_error
 
 
 class ScanAlreadyRunning(Exception):
@@ -469,24 +462,32 @@ def _merge_winner_with_loser(winner: dict, loser: dict) -> dict:
                 "fetched_at_ms": loser_updated,
                 "raw_evidence": loser_evidence,
             })
-    # Codex r4 MINOR-4 — drop any revision that exactly matches the
-    # winner's CURRENT raw_evidence so it isn't both the live evidence
-    # and a historical revision at the same time.
+    # Codex r4 MINOR-4 + r5 MINOR-3 — drop any revision that exactly matches
+    # the winner's CURRENT raw_evidence. Revisions can carry data in two
+    # shapes (raw_evidence inline OR evidence_revision_hash); the dedup
+    # checks BOTH against the current-evidence signature so the live
+    # evidence never appears simultaneously as a historical revision.
     current_signature = json.dumps(winner.get("raw_evidence") or {},
                                    sort_keys=True, separators=(",", ":"))
     seen_hashes: set[str] = {current_signature}
     deduped: list[dict] = []
     for rev in sorted(revisions, key=lambda r: int(r.get("fetched_at_ms") or 0),
                       reverse=True):
-        # Older shape stored only fetched_at_ms + raw_evidence; new shape
-        # adds source_primary_id + evidence_revision_hash. Either way we
-        # dedup on a stable signature.
-        signature = str(rev.get("evidence_revision_hash") or
-                        json.dumps(rev.get("raw_evidence") or rev,
-                                   sort_keys=True, separators=(",", ":")))
-        if signature in seen_hashes:
+        rev_raw = rev.get("raw_evidence")
+        if rev_raw is not None:
+            rev_signature = json.dumps(rev_raw, sort_keys=True,
+                                       separators=(",", ":"))
+        else:
+            rev_signature = str(rev.get("evidence_revision_hash") or
+                                json.dumps(rev, sort_keys=True,
+                                           separators=(",", ":")))
+        explicit_hash = str(rev.get("evidence_revision_hash") or "")
+        if rev_signature in seen_hashes or (
+                explicit_hash and explicit_hash in seen_hashes):
             continue
-        seen_hashes.add(signature)
+        seen_hashes.add(rev_signature)
+        if explicit_hash:
+            seen_hashes.add(explicit_hash)
         deduped.append(rev)
     winner["evidence_revisions"] = deduped[:8]
     winner["severity"] = max(
@@ -592,11 +593,18 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
             fp = candidate["fingerprint"]
             candidate_ids = set(candidate.get("aliases") or []) | {
                 str(candidate.get("osv_primary_id") or "")}
+            # Codex r5 MAJOR — compare on CANONICAL identity so a stored
+            # zope.interface alert and an incoming zope-interface candidate
+            # carrying the same advisory merge into one row instead of
+            # creating a duplicate that gets re-merged every scan.
+            candidate_canon = _canonical_identity(
+                candidate.get("ecosystem"), candidate.get("dep_name"))
             for existing_fp, existing in rows.items():
                 existing_ids = set(existing.get("aliases") or []) | {
                     str(existing.get("osv_primary_id") or "")}
-                if (existing.get("ecosystem") == candidate.get("ecosystem")
-                        and existing.get("dep_name") == candidate.get("dep_name")
+                existing_canon = _canonical_identity(
+                    existing.get("ecosystem"), existing.get("dep_name"))
+                if (existing_canon == candidate_canon
                         and candidate_ids & existing_ids):
                     if existing_fp != fp:
                         candidate["redirected_from"] = sorted(set(

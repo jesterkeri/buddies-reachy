@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 
 import crypto_helpers
+import dep_identity
 import memory
 import storage_client
 import tech_profile
@@ -142,16 +143,22 @@ def durable_opt_out(user_id: str) -> dict:
     with _deny_lock:
         _opt_out_deny_latch.discard(user_id)
     invalidate_tokens(user_id)
-    # Codex r4 MINOR-2 — clear the local checkpoint file + hot-cache entries
-    # so re-opting in later doesn't reuse stale withdrawal scheduling
-    # timestamps. Deferred import avoids the watch_loop → watch_subscriptions
-    # cycle.
+    # Codex r4 MINOR-2 + r5 MINOR-1 — clear the local checkpoint file + hot
+    # cache so re-opting in later doesn't reuse stale withdrawal scheduling
+    # timestamps. Deferred import avoids the watch_loop ↔ watch_subscriptions
+    # cycle. Failure to delete the checkpoint file is surfaced (best-effort
+    # diagnostic) instead of being silently swallowed.
+    purge_status: dict[str, object] = {}
     try:
         import watch_loop
-        watch_loop.purge_user_state(user_id)
-    except Exception:
-        pass
-    return result | {"opted_in": False}
+        entries_dropped, checkpoint_error = watch_loop.purge_user_state(user_id)
+        purge_status = {
+            "purged_hot_cache_entries": entries_dropped,
+            "checkpoint_unlink_error": checkpoint_error,
+        }
+    except Exception as exc:
+        purge_status = {"purge_failed": str(exc)[:240]}
+    return result | {"opted_in": False, "purge": purge_status}
 
 
 def write_opt_in(user_id: str, *, fingerprint: str,
@@ -180,7 +187,11 @@ def write_opt_in(user_id: str, *, fingerprint: str,
 
 
 def _dep_identity(ecosystem: str, name: str) -> str:
-    return f"{ecosystem}:{name}".lower()
+    # Codex r5 CRITICAL — share the one ecosystem-aware canonicalization
+    # function so Go module case sensitivity is preserved at query-build
+    # time and PyPI PEP 503 equivalence is honored before OSV ever sees
+    # the request. Earlier blanket lowercase collapsed distinct Go modules.
+    return dep_identity.canonical_identity(ecosystem, name)
 
 
 def likely_private(ecosystem: str, name: str) -> bool:

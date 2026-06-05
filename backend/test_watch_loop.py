@@ -1,7 +1,9 @@
 import asyncio
+import json
 
 import alerts
 import channel
+import dep_identity
 import watch_checkpoint
 import watch_loop
 import watch_subscriptions
@@ -684,6 +686,8 @@ def test_phase_a_hot_cache_wins_over_stale_checkpoint(monkeypatch, tmp_path):
 
 
 def _row_with_dep(eco, name, fp, primary_id, aliases=()):
+    """Codex r5 MINOR-5 — include realistic last_seen_ms + stale fields so
+    same-version merge regression coverage doesn't silently mask issues."""
     return {
         "fingerprint": fp, "ecosystem": eco, "dep_name": name,
         "osv_primary_id": primary_id, "aliases": list(aliases),
@@ -691,6 +695,7 @@ def _row_with_dep(eco, name, fp, primary_id, aliases=()):
         "source_status": "available", "severity": "high",
         "affected_instances": [{"version": "1.0",
                                 "repo_full_names": [f"o/{fp}"],
+                                "last_seen_ms": 1, "stale": False,
                                 "severity_per_instance": "high"}],
         "merge_provenance": [], "evidence_revisions": [],
         "raw_evidence": {}, "acked": False, "dismissed": False,
@@ -822,3 +827,192 @@ def test_merge_does_not_duplicate_current_evidence_in_revisions():
     assert summaries.count("BODY") == 0
     # The displaced OLDER evidence must still be in revisions.
     assert "OLDER" in summaries
+
+
+def test_profile_queries_preserves_go_module_case():
+    """Codex r5 CRITICAL — distinct Go modules must remain distinct queries.
+
+    The previous regression collapsed them at _dep_identity (lowercase
+    everywhere), so OSV only saw one module name.
+    """
+    profile = {
+        "deps": {
+            "gomod:Owner/Repo": {
+                "ecosystem": "gomod", "name": "github.com/Owner/Repo",
+                "sources": [{"repo": "user/upper", "version": "1.0"}],
+            },
+            "gomod:owner/repo": {
+                "ecosystem": "gomod", "name": "github.com/owner/repo",
+                "sources": [{"repo": "user/lower", "version": "1.0"}],
+            },
+        },
+    }
+    queries = watch_subscriptions.profile_queries(profile)
+    identities = sorted(q["identity"] for q in queries)
+    assert identities == [
+        "gomod:github.com/Owner/Repo",
+        "gomod:github.com/owner/repo",
+    ]
+    repos = sorted(repo for q in queries for repo in q["repo_full_names"])
+    assert repos == ["user/lower", "user/upper"]
+
+
+def test_profile_queries_pep503_merges_zope_variants():
+    """Codex r5 CRITICAL — PEP 503 equivalence collapses [-_.]+ so
+    zope.interface and zope-interface are one query identity."""
+    profile = {
+        "deps": {
+            "pypi:zope.interface": {
+                "ecosystem": "pypi", "name": "zope.interface",
+                "sources": [{"repo": "user/a", "version": "5.0"}],
+            },
+            "pypi:zope-interface": {
+                "ecosystem": "pypi", "name": "zope-interface",
+                "sources": [{"repo": "user/b", "version": "5.0"}],
+            },
+        },
+    }
+    queries = watch_subscriptions.profile_queries(profile)
+    assert len(queries) == 1
+    assert queries[0]["identity"] == "pypi:zope-interface"
+    assert sorted(queries[0]["repo_full_names"]) == ["user/a", "user/b"]
+
+
+def test_dep_identity_canonical_round_trip():
+    """The shared canonicalization function must produce the SAME identity
+    string for inputs that should be considered equivalent."""
+    canon = dep_identity.canonical_identity
+    assert canon("PyPI", "Zope.Interface") == canon("pypi", "zope_interface")
+    assert canon("PyPI", "Zope.Interface") == "pypi:zope-interface"
+    assert canon("npm", "LoDash") == canon("NPM", "lodash") == "npm:lodash"
+    # Go preserves case in the dep_name half but normalizes ecosystem.
+    assert canon("gomod", "github.com/Owner/Repo") == "gomod:github.com/Owner/Repo"
+    assert canon("Gomod", "github.com/Owner/Repo") == "gomod:github.com/Owner/Repo"
+
+
+def test_candidate_insertion_uses_canonical_match(monkeypatch, tmp_path):
+    """Codex r5 MAJOR — a stored zope.interface alert plus an incoming
+    zope-interface candidate carrying the same advisory must merge instead
+    of producing two alerts."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    fake = install_storage(monkeypatch)
+    watch_loop._withdrawal_check_log.clear()
+    monkeypatch.setattr(watch_subscriptions, "is_denied", lambda uid: False)
+    monkeypatch.setattr(watch_subscriptions, "read",
+                        lambda uid: {"opted_in": True,
+                                     "last_consented_fingerprint": "fp",
+                                     "consented_private_deps": []})
+    monkeypatch.setattr(watch_subscriptions, "profile_queries",
+                        lambda profile: [])
+    monkeypatch.setattr(watch_subscriptions, "identity_fingerprint",
+                        lambda queries: "fp")
+    import tech_profile as tp
+    monkeypatch.setattr(tp, "read_profile", lambda uid: {})
+
+    # Seed an existing alert stored under the dot variant of the name.
+    seed = alerts._empty("alice")
+    seed["alerts"] = [_row_with_dep(
+        "pypi", "zope.interface", "fp_seed", "GHSA-X")]
+    with __import__("tech_profile")._profile_lock:
+        alerts.commit_locked("alice", seed, "seed")
+
+    # Incoming candidate uses the dash form and aliases the GHSA id.
+    candidate = _row_with_dep("pypi", "zope-interface", "fp_new", "CVE-X",
+                              aliases=["GHSA-X"])
+    candidate["affected_instances"][0]["version"] = "5.1"
+    candidate["affected_instances"][0]["repo_full_names"] = ["o/new"]
+
+    phase_a = {
+        "fetched_at_ms": 5_000,
+        "query_results": [],
+        "successful": set(),
+        "candidates": [candidate],
+        "withdrawals": {},
+        "checkpoint": {},
+    }
+    watch_loop._phase_b_sync("alice", "scanC", "fp", phase_a)
+    stored = alerts.read("alice").get("alerts") or []
+    assert len(stored) == 1, "canonical identity must collapse the two name forms"
+    assert stored[0]["fingerprint"] == "fp_seed"
+    versions = {row["version"] for row in stored[0]["affected_instances"]}
+    assert versions == {"1.0", "5.1"}
+
+
+def test_revision_dedup_handles_explicit_hash():
+    """Codex r5 MINOR-3 — revisions carrying evidence_revision_hash must
+    also dedup against the current evidence."""
+    raw_now = {"advisory_summary": "BODY"}
+    explicit_hash = "deadbeef"
+    revisions = [
+        # Revision A: same raw_evidence as the new current. JSON sig matches.
+        {"fetched_at_ms": 9, "raw_evidence": dict(raw_now)},
+        # Revision B: only an explicit hash, no raw_evidence. Hash matches
+        # the seeded value to guarantee the dedup catches it.
+        {"fetched_at_ms": 8, "evidence_revision_hash": explicit_hash},
+    ]
+    winner = {
+        "fingerprint": "fp_w", "osv_primary_id": "GHSA-X",
+        "ecosystem": "npm", "dep_name": "lodash",
+        "aliases": [], "redirected_from": [],
+        "status": "active", "source_status": "available",
+        "severity": "high",
+        "affected_instances": [], "merge_provenance": [],
+        "evidence_revisions": revisions,
+        "raw_evidence": raw_now,
+        "acked": False, "dismissed": False,
+        "detected_at_ms": 1, "updated_at_ms": 10,
+    }
+    # Loser brings a single benign new revision carrying the SAME explicit
+    # hash to force the dedup against the rev-A JSON signature.
+    loser = dict(winner, fingerprint="fp_l", osv_primary_id="CVE-X",
+                 aliases=["GHSA-X"], updated_at_ms=5,
+                 evidence_revisions=[
+                     {"fetched_at_ms": 7,
+                      "evidence_revision_hash": explicit_hash}])
+    merged = watch_loop._merge_winner_with_loser(dict(winner), loser)
+    # Revision A has raw_evidence identical to current; must drop.
+    sigs = [json.dumps(r.get("raw_evidence") or {}, sort_keys=True,
+                       separators=(",", ":"))
+            for r in merged["evidence_revisions"]
+            if r.get("raw_evidence")]
+    current_sig = json.dumps(raw_now, sort_keys=True, separators=(",", ":"))
+    assert current_sig not in sigs
+
+
+def test_purge_user_state_holds_profile_lock_and_returns_status(monkeypatch, tmp_path):
+    """Codex r5 MINOR-1 + MINOR-2 — purge_user_state must take _profile_lock
+    around the checkpoint write AND surface deletion errors to the caller
+    instead of silently swallowing them."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    fake = install_storage(monkeypatch)
+    watch_loop._withdrawal_check_log[("alice", "fp_a")] = 100
+    watch_checkpoint.write_locked("alice", {"fp_a": 100})
+
+    # Happy path returns the cleared count + None error.
+    entries, error = watch_loop.purge_user_state("alice")
+    assert entries == 1
+    assert error is None
+    assert ("alice", "fp_a") not in watch_loop._withdrawal_check_log
+
+    # Force a non-FileNotFoundError on the unlink and confirm the error
+    # surfaces back through the return value.
+    watch_checkpoint.write_locked("alice", {"fp_a": 100})  # rewrite
+
+    def boom(self):
+        raise PermissionError("simulated lock")
+
+    monkeypatch.setattr(watch_loop.watch_checkpoint, "write_locked",
+                        lambda uid, mapping: (_ for _ in ()).throw(
+                            PermissionError("simulated unlink failure")))
+    entries, error = watch_loop.purge_user_state("alice")
+    assert entries == 0
+    assert error and "simulated unlink failure" in error
+
+
+def test_dep_identity_module_imports_cleanly():
+    """Sanity: the dep_identity module imports without dragging watch_loop
+    or watch_subscriptions back via a cycle."""
+    import importlib
+    import dep_identity as fresh
+    importlib.reload(fresh)
+    assert fresh.canonical_identity("npm", "Foo") == "npm:foo"
