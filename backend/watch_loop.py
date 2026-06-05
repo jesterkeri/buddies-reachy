@@ -262,11 +262,13 @@ def _merge_existing_collisions(rows: dict) -> tuple[dict, list[dict]]:
 
     # Group by (ecosystem, dep_name) FIRST; collisions only form within a
     # group. Two lodash alerts can collide; a lodash alert and a different
-    # package's alert sharing a CVE id cannot.
+    # package's alert sharing a CVE id cannot. Both axes are lowercased
+    # because PyPI is case-insensitive (PEP 503: Django and django are the
+    # same package; Codex r3 MINOR-2).
     by_dep: dict[tuple[str, str], dict] = {}
     for fp, row in rows.items():
         key = (str(row.get("ecosystem") or "").lower(),
-               str(row.get("dep_name") or ""))
+               str(row.get("dep_name") or "").lower())
         by_dep.setdefault(key, {})[fp] = row
 
     merged: dict[str, dict] = {}
@@ -394,14 +396,33 @@ def _merge_winner_with_loser(winner: dict, loser: dict) -> dict:
         winner["source_status"] = "check_incomplete"
     else:
         winner["source_status"] = "missing"
-    winner["updated_at_ms"] = max(int(winner.get("updated_at_ms") or 0),
-                                  int(loser.get("updated_at_ms") or 0))
-    # raw_evidence: keep whichever is more recent by updated_at_ms.
-    if int(loser.get("updated_at_ms") or 0) > int(winner.get("updated_at_ms") or 0):
-        winner["raw_evidence"] = loser.get("raw_evidence") or winner.get("raw_evidence")
-    # evidence_revisions: union, keep newest 8 by fetched_at_ms.
+    # Codex r3 M1 — capture both timestamps BEFORE updating winner so the
+    # evidence-comparison check has a meaningful answer. Previously the max
+    # ran first, so loser.updated_at_ms > winner.updated_at_ms was always
+    # false and the loser's newer evidence could never win.
+    winner_updated = int(winner.get("updated_at_ms") or 0)
+    loser_updated = int(loser.get("updated_at_ms") or 0)
+    winner["updated_at_ms"] = max(winner_updated, loser_updated)
+    # evidence_revisions: union the loser's history. If the loser supplies
+    # the winning evidence we must also push the WINNER'S displaced current
+    # evidence into the revisions list so it isn't silently lost.
     revisions = list(winner.get("evidence_revisions") or [])
     revisions.extend(loser.get("evidence_revisions") or [])
+    if loser_updated > winner_updated:
+        displaced = winner.get("raw_evidence") or {}
+        winner["raw_evidence"] = loser.get("raw_evidence") or displaced
+        if displaced:
+            revisions.append({
+                "fetched_at_ms": winner_updated,
+                "raw_evidence": displaced,
+            })
+    else:
+        loser_evidence = loser.get("raw_evidence") or {}
+        if loser_evidence:
+            revisions.append({
+                "fetched_at_ms": loser_updated,
+                "raw_evidence": loser_evidence,
+            })
     seen_hashes: set[str] = set()
     deduped: list[dict] = []
     for rev in sorted(revisions, key=lambda r: int(r.get("fetched_at_ms") or 0),
@@ -446,12 +467,16 @@ def _select_withdrawal_checks(envelope: dict, checkpoint: dict[str, int],
 def _phase_a(user_id: str, frozen_queries: list[dict]) -> dict:
     fetched_at = alerts.now_ms()
     current = alerts.read(user_id)
-    # Load + seed the per-user withdrawal cursor from its dedicated blob
-    # (Codex r2 M3). _withdrawal_check_log is a hot cache rebuilt each
-    # phase A; the blob is the durable record.
+    # Load the per-user withdrawal cursor from its dedicated checkpoint
+    # file. Codex r3 M3 — only seed entries MISSING from the hot cache so
+    # a failed prior checkpoint write doesn't undo fairness on the next
+    # scan. Hot cache always wins for keys present in both.
     checkpoint = watch_checkpoint.read(user_id)
     for fp, ts in checkpoint.items():
-        _withdrawal_check_log[(user_id, fp)] = ts
+        key = (user_id, fp)
+        _withdrawal_check_log.setdefault(key, ts)
+    user_cache = {fp: ts for (uid, fp), ts in _withdrawal_check_log.items()
+                  if uid == user_id}
     query_results = osv.query_batch(frozen_queries)
     candidates = []
     successful = set()
@@ -464,7 +489,7 @@ def _phase_a(user_id: str, frozen_queries: list[dict]) -> dict:
             if not vuln.get("withdrawn"):
                 candidates.append(_normalize_alert(vuln, query, fetched_at))
     withdrawals = {}
-    for row in _select_withdrawal_checks(current, checkpoint, fetched_at):
+    for row in _select_withdrawal_checks(current, user_cache, fetched_at):
         advisory_id = str(row.get("osv_primary_id") or "")
         if advisory_id:
             withdrawals[row["fingerprint"]] = osv.fetch_for_withdrawal_check(advisory_id)
@@ -732,9 +757,16 @@ async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> 
             raise ScanConsentDrift("dependency identities changed since consent")
         scan_id = f"scan-{uuid.uuid4().hex[:16]}"
         scan_status.create(scan_id, user_id)
-        task = asyncio.create_task(run_scan(
-            user_id, scan_id, entry["queries"], entry["identity_fingerprint"],
-            resolve_model))
+        try:
+            task = asyncio.create_task(run_scan(
+                user_id, scan_id, entry["queries"], entry["identity_fingerprint"],
+                resolve_model))
+        except Exception:
+            # Codex r3 MINOR-4 — don't leave a permanently-queued scan_status
+            # entry if task creation itself fails.
+            scan_status.update(scan_id, status="failed",
+                               error="task creation failed", finished=True)
+            raise
         _active_tasks.add(task)
         task.add_done_callback(_active_tasks.discard)
         return {"status": "accepted", "scan_id": scan_id}

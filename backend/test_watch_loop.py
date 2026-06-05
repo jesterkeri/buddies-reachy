@@ -128,14 +128,15 @@ def test_manual_scan_releases_lease_on_consent_drift(monkeypatch):
     assert "alice" not in watch_loop._in_flight_scans
 
 
-def test_withdrawal_check_persists_cursor_via_checkpoint_blob(monkeypatch):
+def test_withdrawal_check_persists_cursor_via_checkpoint_blob(monkeypatch, tmp_path):
     """Codex r2 M3 + test promotion — exercise _phase_b_sync, then verify
-    the cursor blob is what survives restart (not the alerts blob).
+    the cursor file is what survives restart (not the alerts blob).
 
     Codex r2 flagged the r2 inline test as a behavioral spec rather than
-    an integration test. This drives the real loop through phase B and
-    inspects the committed checkpoint via the (mocked) storage layer.
+    an integration test. Codex r3 M2 moved the checkpoint to local FS, so
+    BUDDIES_HOME is isolated to tmp_path here.
     """
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
     fake = install_storage(monkeypatch)
     watch_loop._withdrawal_check_log.clear()
 
@@ -509,6 +510,11 @@ def test_watch_interval_clamps_positive_minimum(monkeypatch):
     waited_for: list[float] = []
 
     async def fake_wait_for(awaitable, timeout):
+        # Close the un-awaited coroutine so pytest doesn't surface a
+        # "coroutine 'Event.wait' was never awaited" runtime warning
+        # (Codex r3 MINOR-5).
+        if hasattr(awaitable, "close"):
+            awaitable.close()
         waited_for.append(timeout)
         raise asyncio.TimeoutError()
 
@@ -528,3 +534,137 @@ def test_watch_interval_clamps_positive_minimum(monkeypatch):
     asyncio.run(scenario())
     assert waited_for, "scheduled_loop should call wait_for at least once"
     assert all(t >= watch_loop._MIN_WATCH_INTERVAL_SEC for t in waited_for)
+
+
+def test_merge_newer_evidence_wins_and_preserves_displaced(monkeypatch):
+    """Codex r3 M1 — loser with newer updated_at_ms must contribute its
+    raw_evidence, and the winner's displaced evidence must be retained in
+    evidence_revisions instead of being silently lost."""
+    winner = {
+        "fingerprint": "fp_w", "osv_primary_id": "GHSA-X",
+        "ecosystem": "npm", "dep_name": "lodash",
+        "aliases": [], "redirected_from": [],
+        "status": "active", "source_status": "available",
+        "severity": "high",
+        "affected_instances": [{"version": "1.0",
+                                "severity_per_instance": "high"}],
+        "merge_provenance": [], "evidence_revisions": [],
+        "raw_evidence": {"advisory_summary": "OLD"},
+        "acked": False, "dismissed": False,
+        "detected_at_ms": 1, "updated_at_ms": 10,
+    }
+    loser = dict(winner)
+    loser["fingerprint"] = "fp_l"
+    loser["osv_primary_id"] = "CVE-X"
+    loser["aliases"] = ["GHSA-X"]
+    loser["raw_evidence"] = {"advisory_summary": "NEW"}
+    loser["detected_at_ms"] = 2
+    loser["updated_at_ms"] = 20
+    merged = watch_loop._merge_winner_with_loser(dict(winner), loser)
+    assert merged["raw_evidence"] == {"advisory_summary": "NEW"}
+    assert merged["updated_at_ms"] == 20
+    # The displaced winner-side OLD evidence must live on in revisions.
+    summaries = [(rev.get("raw_evidence") or {}).get("advisory_summary")
+                 for rev in merged.get("evidence_revisions") or []]
+    assert "OLD" in summaries
+
+
+def test_merge_older_loser_pushes_its_evidence_into_revisions():
+    """Codex r3 M1 — even when winner keeps its raw_evidence, the loser's
+    evidence must NOT be silently dropped from the merged history."""
+    winner = {
+        "fingerprint": "fp_w", "osv_primary_id": "GHSA-X",
+        "ecosystem": "npm", "dep_name": "lodash",
+        "aliases": [], "redirected_from": [],
+        "status": "active", "source_status": "available",
+        "severity": "high",
+        "affected_instances": [], "merge_provenance": [],
+        "evidence_revisions": [], "raw_evidence": {"advisory_summary": "WIN"},
+        "acked": False, "dismissed": False,
+        "detected_at_ms": 1, "updated_at_ms": 30,
+    }
+    loser = dict(winner, fingerprint="fp_l", osv_primary_id="CVE-X",
+                 aliases=["GHSA-X"], updated_at_ms=10,
+                 raw_evidence={"advisory_summary": "LOSE"})
+    merged = watch_loop._merge_winner_with_loser(dict(winner), loser)
+    assert merged["raw_evidence"]["advisory_summary"] == "WIN"
+    summaries = [(rev.get("raw_evidence") or {}).get("advisory_summary")
+                 for rev in merged.get("evidence_revisions") or []]
+    assert "LOSE" in summaries
+
+
+def test_collision_merge_normalizes_pypi_name_casing():
+    """Codex r3 MINOR-2 — Django and django are the same package per PEP 503."""
+    rows = {
+        "fp_upper": {"fingerprint": "fp_upper", "ecosystem": "PyPI",
+                     "dep_name": "Django", "osv_primary_id": "GHSA-X",
+                     "aliases": [], "redirected_from": [],
+                     "status": "active", "source_status": "available",
+                     "severity": "high",
+                     "affected_instances": [{"version": "4.0",
+                                             "severity_per_instance": "high"}],
+                     "merge_provenance": [], "evidence_revisions": [],
+                     "raw_evidence": {},
+                     "acked": False, "dismissed": False,
+                     "detected_at_ms": 1, "updated_at_ms": 1},
+        "fp_lower": {"fingerprint": "fp_lower", "ecosystem": "pypi",
+                     "dep_name": "django", "osv_primary_id": "CVE-X",
+                     "aliases": ["GHSA-X"], "redirected_from": [],
+                     "status": "active", "source_status": "available",
+                     "severity": "high",
+                     "affected_instances": [{"version": "5.0",
+                                             "severity_per_instance": "high"}],
+                     "merge_provenance": [], "evidence_revisions": [],
+                     "raw_evidence": {},
+                     "acked": False, "dismissed": False,
+                     "detected_at_ms": 2, "updated_at_ms": 2},
+    }
+    merged, audit = watch_loop._merge_existing_collisions(rows)
+    assert len(merged) == 1
+    assert any(e.get("kind") == "ALERT_ALIAS_COLLISION_MERGED" for e in audit)
+
+
+def test_watch_checkpoint_empty_mapping_deletes_file(monkeypatch, tmp_path):
+    """Codex r3 MINOR-1 — empty checkpoint write must clear stale state."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    watch_checkpoint.write_locked("alice", {"fp_a": 100})
+    path = watch_checkpoint._checkpoint_path("alice")
+    assert path.exists()
+    watch_checkpoint.write_locked("alice", {})
+    assert not path.exists()
+
+
+def test_watch_checkpoint_corruption_returns_empty(monkeypatch, tmp_path):
+    """Codex r3 NIT — corrupt checkpoint file must surface as empty cursor,
+    never raise into the caller."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    path = watch_checkpoint._checkpoint_path("alice")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"garbage that won't decrypt")
+    assert watch_checkpoint.read("alice") == {}
+
+
+def test_phase_a_hot_cache_wins_over_stale_checkpoint(monkeypatch, tmp_path):
+    """Codex r3 M3 — phase A must only seed entries MISSING from the hot
+    cache so a failed prior checkpoint write doesn't undo fairness."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    fake = install_storage(monkeypatch)
+    watch_loop._withdrawal_check_log.clear()
+    # Seed a stale checkpoint that says fp_a was checked at t=100.
+    watch_checkpoint.write_locked("alice", {"fp_a": 100, "fp_b": 100})
+    # Hot cache claims fp_a was already re-checked at t=500 (after the
+    # checkpoint was last written).
+    watch_loop._withdrawal_check_log[("alice", "fp_a")] = 500
+
+    # Drive phase A with no candidates and no withdrawals; we only care
+    # about the seeding behavior.
+    monkeypatch.setattr(watch_loop.osv, "query_batch",
+                        lambda queries: [])
+
+    # Need a non-empty alerts blob for current = alerts.read; use an
+    # empty envelope which is acceptable here.
+    result = watch_loop._phase_a("alice", [])
+    # Hot cache value for fp_a must survive.
+    assert watch_loop._withdrawal_check_log[("alice", "fp_a")] == 500
+    # fp_b had no hot-cache entry so the seed value lands.
+    assert watch_loop._withdrawal_check_log[("alice", "fp_b")] == 100
