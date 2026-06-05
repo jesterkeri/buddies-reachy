@@ -114,6 +114,8 @@ export interface ProjectSessionState {
 
 const STORAGE_KEY = 'buddies-project-session';
 import { CONFIG_SERVER } from '../../api/config';
+import { detectStack } from './stackDetect';
+import { getUserEntityId } from '../../types';
 
 function defaultState(): ProjectSessionState {
   return {
@@ -714,6 +716,14 @@ export async function connectRepo(): Promise<void> {
     // P2.1: warm the active diff so Hawk/Radar see it on the first chat send
     // after connect. No-ops when activeBranch == defaultBranch.
     void refreshDiff();
+
+    // P2.4: scan the repo's manifests + service configs browser-side (PAT
+    // stays in the browser per the P2.1 pattern), then POST the normalized
+    // snapshot to /api/tech-profile/update. Backend merges it into the
+    // user's persistent profile + refreshes the Hawk/Radar tech_profile
+    // cache for any active session. Fire-and-forget; agents work fine
+    // without the profile, this just makes their advice more relevant.
+    void updateTechProfile(repoInfo.fullName, repoInfo.language || '');
   } catch (err: any) {
     state = {
       ...state,
@@ -809,6 +819,33 @@ export function disconnectRepo(): void {
   };
   notify();
   syncToBackend();
+}
+
+// ── P2.4 — push detected stack snapshot to backend (PAT stays browser-side) ──
+
+async function updateTechProfile(repoFullName: string, primaryLanguage: string): Promise<void> {
+  try {
+    const snapshot = await detectStack(repoFullName, primaryLanguage);
+    await fetch('/api/tech-profile/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: getUserEntityId(),
+        snapshot,
+      }),
+    });
+  } catch {
+    // Best-effort: a failed scan or POST never blocks the connect flow.
+    // The next connect or future refresh will retry.
+  }
+}
+
+/** Re-run the stack detection on the currently connected repo and POST it.
+ *  Exposed so the GitHub tab can offer a manual REFRESH PROFILE button
+ *  (future P2.2 polish) without needing to disconnect/reconnect. */
+export async function refreshTechProfile(): Promise<void> {
+  if (!state.repoConnected || !state.repoInfo) return;
+  await updateTechProfile(state.repoInfo.fullName, state.repoInfo.language || '');
 }
 
 function syncToBackend(): void {

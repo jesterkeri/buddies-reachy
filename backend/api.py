@@ -10,6 +10,7 @@ agent's reply is returned directly and rendered as Buddy in the UI.
 """
 
 import asyncio
+import json
 import re
 import uuid
 import time
@@ -34,6 +35,7 @@ import pending_log
 import memory
 import storage_client
 import summarizer
+import tech_profile
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -178,6 +180,16 @@ async def send_message(sid: str, req: Request):
         mem_ctx = (ACTIVE_SESSIONS.get(sid) or {}).get("memory_context") or ""
         if mem_ctx:
             augmented = f"{mem_ctx}\n\n---\n\n{augmented}"
+
+        # P2.4 — inject the user's tech profile for Hawk + Radar only (same
+        # gate as the repo blocks). Cached at session START + refreshed by
+        # the /api/tech-profile/update endpoint when the user connects a new
+        # repo. The block is self-fenced (BEGIN_UNTRUSTED_TECH_PROFILE_DATA)
+        # so a malicious dep name can't break out.
+        if target in REPO_ACCESS_AGENTS:
+            tp_block = (ACTIVE_SESSIONS.get(sid) or {}).get("tech_profile") or ""
+            if tp_block:
+                augmented = f"{tp_block}\n\n---\n\n{augmented}"
 
         # Connected-repo context — ONLY the two code-facing agents get it. The
         # repo connection is REAL (the user connected it), but the CONTENT
@@ -373,6 +385,163 @@ async def delete_session(session_id: str, user_id: str = ""):
     return result
 
 
+# ── P2.4 — Tech profile (stack-affinity learning) ────────────────────────
+#
+# AUTH NOTE (Codex r1 CRITICAL, deferred to task #62): these endpoints accept
+# a client-supplied user_id without proving the caller owns it — the same gap
+# the /api/sessions and /api/memory endpoints already have from Phase 1. A
+# crafted request from another origin or process could read, poison, or wipe
+# any user's profile. Until task #62 lands an auth layer:
+#   - same-origin defense via the Origin header rejects cross-origin browser
+#     attempts (CORS already blocks the browser path; this is belt+braces);
+#   - user_id is slug-validated server-side (memory._validate_id) to block
+#     path traversal and overly long values;
+#   - a process-local lock serializes read-modify-write so concurrent posts
+#     from one backend process don't lose data (does NOT mitigate auth abuse);
+#   - body-size cap on POST rejects unreasonably large snapshots (Codex r2
+#     MAJOR — FastAPI parses the full body before our validators run).
+# This is a known gap; do not deploy multi-tenant until #62 ships.
+
+import os
+_ALLOWED_ORIGINS = {
+    o.strip() for o in os.environ.get(
+        "BUDDIES_ALLOWED_ORIGINS",
+        "http://localhost:5173 http://localhost:3000 http://127.0.0.1:5173",
+    ).split()
+    if o.strip()
+}
+
+# Codex r2 MAJOR — bound the HTTP request body for tech-profile snapshots.
+# A 400-dep snapshot with reasonable string sizes fits in ~80KB; 256KB leaves
+# generous headroom but blocks a memory-thrash payload before JSON parsing.
+_MAX_TECH_PROFILE_BODY = 256 * 1024
+
+
+def _check_same_origin(req: Request) -> str | None:
+    """Reject requests whose Origin doesn't match an allow-listed dev origin.
+    A missing Origin (curl, server-to-server) is accepted for now because the
+    backend has no auth layer yet; in the SaaS phase (#62) that should flip
+    to deny-by-default with a per-user token. Returns an error string or None."""
+    origin = req.headers.get("origin") or ""
+    if origin and origin not in _ALLOWED_ORIGINS:
+        return f"origin {origin!r} not allowed; reset BUDDIES_ALLOWED_ORIGINS to allow it"
+    return None
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+async def _read_body_capped(req: Request, limit: int) -> bytes:
+    """Read the request body chunk-by-chunk with a running byte counter,
+    raising _BodyTooLarge if it exceeds `limit`. This is the only correct
+    place to enforce a request size limit: Codex r3 — Content-Length headers
+    are absent on chunked transfers, and Starlette has no default body cap.
+    Reject early before allocating the full JSON tree."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in req.stream():
+        total += len(chunk)
+        if total > limit:
+            raise _BodyTooLarge(f"body exceeds limit ({total} > {limit})")
+        if chunk:
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@core_app.post("/api/tech-profile/update")
+async def tech_profile_update(req: Request):
+    """Receive a connected-repo stack snapshot (browser-built, PAT stays in
+    the browser per the P2.1 pattern) and merge it into the user's persistent
+    profile. Refreshes any active session's cached tech_profile_block so
+    Hawk + Radar see the new stack on the next chat turn without waiting
+    for the next session START.
+    """
+    deny = _check_same_origin(req)
+    if deny:
+        return JSONResponse(status_code=403, content={"error": deny})
+    # Codex r3 — stream the body with a running cap. Header-only check is
+    # bypassable on chunked transfers (Starlette has no default body limit).
+    try:
+        raw = await _read_body_capped(req, _MAX_TECH_PROFILE_BODY)
+    except _BodyTooLarge as e:
+        return JSONResponse(status_code=413, content={"error": str(e)})
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        return JSONResponse(status_code=400, content={"error": f"invalid JSON: {e}"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+    user_id = (body.get("user_id") or "").strip()
+    snapshot = body.get("snapshot") or {}
+    if not user_id:
+        return JSONResponse(status_code=400, content={"error": "user_id required"})
+    try:
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            None, lambda: tech_profile.update_from_repo(user_id, snapshot))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    # Cache refresh is best-effort. The persisted update already succeeded, so
+    # a transient read failure must not turn the request into a false 500.
+    try:
+        fresh = await loop.run_in_executor(
+            None, lambda: tech_profile.tech_profile_block(user_id))
+        for sess in ACTIVE_SESSIONS.values():
+            if sess.get("user_id") == user_id:
+                sess["tech_profile"] = fresh
+    except Exception as e:
+        print(f"[tech_profile] cache refresh skipped after successful update: {e}")
+    return result
+
+
+@core_app.get("/api/tech-profile")
+async def tech_profile_get(req: Request, user_id: str = ""):
+    """Ranked summary of the user's tech profile — for the future Settings or
+    Dev Info tab UI (P2.2). The raw profile JSON stays server-side; we expose
+    only the ranked, bounded summary."""
+    deny = _check_same_origin(req)
+    if deny:
+        return JSONResponse(status_code=403, content={"error": deny})
+    if not user_id:
+        return {"summary": tech_profile.affinity_summary(None)}
+    try:
+        # Slug-check; reject path traversal and overly long ids.
+        memory._validate_id(user_id, kind="user_id")
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    loop = asyncio.get_running_loop()
+    profile = await loop.run_in_executor(
+        None, lambda: tech_profile.read_profile(user_id))
+    return {"summary": tech_profile.affinity_summary(profile)}
+
+
+@core_app.delete("/api/tech-profile")
+async def tech_profile_clear(req: Request, user_id: str = ""):
+    deny = _check_same_origin(req)
+    if deny:
+        return JSONResponse(status_code=403, content={"error": deny})
+    if not user_id:
+        return JSONResponse(status_code=400, content={"error": "user_id required"})
+    try:
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            None, lambda: tech_profile.clear_profile(user_id))
+        # Drop the active-session caches so the deleted profile doesn't keep
+        # leaking into Hawk/Radar's prompt for this user.
+        for sess in ACTIVE_SESSIONS.values():
+            if sess.get("user_id") == user_id:
+                sess["tech_profile"] = ""
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+    return result
+
+
 @core_app.get("/api/memory/sessions")
 async def memory_sessions(user_id: str = ""):
     """List the user's stored sessions in the 7-day recall window (for the
@@ -543,6 +712,17 @@ async def session_event(req: Request):
                     print(f"[session] memory context cached ({mem_ctx.count(chr(10))} lines)")
             except Exception as e:
                 print(f"[session] memory context skipped: {e}")
+
+            # P2.4 — cache the tech profile alongside memory_context so every
+            # chat turn this session can inject it without a storage round-trip.
+            try:
+                tp_block = await loop.run_in_executor(
+                    None, lambda: tech_profile.tech_profile_block(user_id))
+                ACTIVE_SESSIONS[session_id]["tech_profile"] = tp_block
+                if tp_block:
+                    print(f"[session] tech profile cached ({tp_block.count(chr(10))} lines)")
+            except Exception as e:
+                print(f"[session] tech profile skipped: {e}")
 
     elif event == "end":
         if session_id and session_id in ACTIVE_SESSIONS:
