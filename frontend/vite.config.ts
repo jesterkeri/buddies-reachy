@@ -4,6 +4,11 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Proxies below run only under `vite dev`. `vite preview` and the built
+  // production output do NOT carry them; a deployed Buddies needs a real
+  // reverse proxy (caddy / nginx) putting both backend ports behind the
+  // canonical public origin. v1 is dev-only per the local-only-until-MVP
+  // workflow, so this is documented and accepted.
   server: {
     port: 5173,
     proxy: {

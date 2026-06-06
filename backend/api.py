@@ -717,22 +717,11 @@ async def delete_session(req: Request, session_id: str, user_id: str = ""):
 
 # ── P2.4 — Tech profile (stack-affinity learning) ────────────────────────
 #
-# AUTH NOTE (Codex r1 CRITICAL, deferred to task #62): these endpoints accept
-# a client-supplied user_id without proving the caller owns it — the same gap
-# the /api/sessions and /api/memory endpoints already have from Phase 1. A
-# crafted request from another origin or process could read, poison, or wipe
-# any user's profile. Until task #62 lands an auth layer:
-#   - same-origin defense via the Origin header rejects cross-origin browser
-#     attempts (CORS already blocks the browser path; this is belt+braces);
-#   - user_id is slug-validated server-side (memory._validate_id) to block
-#     path traversal and overly long values;
-#   - a process-local lock serializes read-modify-write so concurrent posts
-#     from one backend process don't lose data (does NOT mitigate auth abuse);
-#   - body-size cap on POST rejects unreasonably large snapshots (Codex r2
-#     MAJOR — FastAPI parses the full body before our validators run).
-# This is a known gap; do not deploy multi-tenant until #62 ships.
+# AUTH NOTE (#62 SHIPPED): each handler now calls _require_owner_entity to
+# verify the cookie/Bearer-authenticated entity owns the requested user_id.
+# The _check_same_origin and _ALLOWED_ORIGINS helpers below remain as
+# defense-in-depth for Bearer paths the middleware doesn't gate by Origin.
 
-import os
 _ALLOWED_ORIGINS = {
     o.strip() for o in os.environ.get(
         "BUDDIES_ALLOWED_ORIGINS",
@@ -749,10 +738,11 @@ _MAX_ALERTS_BODY = 64 * 1024
 
 
 def _check_same_origin(req: Request) -> str | None:
-    """Reject requests whose Origin doesn't match an allow-listed dev origin.
-    A missing Origin (curl, server-to-server) is accepted for now because the
-    backend has no auth layer yet; in the SaaS phase (#62) that should flip
-    to deny-by-default with a per-user token. Returns an error string or None."""
+    """Belt-and-braces Origin check for handlers that also call _require_*
+    (kept post-#62 because the auth middleware only enforces same-origin on
+    cookie + unsafe-method paths; Bearer paths still benefit from this
+    explicit allowlist). A missing Origin (curl, server-to-server) is
+    accepted. Returns an error string or None."""
     origin = req.headers.get("origin") or ""
     if origin and origin not in _ALLOWED_ORIGINS:
         return f"origin {origin!r} not allowed; reset BUDDIES_ALLOWED_ORIGINS to allow it"
