@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { CONFIG_SERVER } from '../../api/config';
+import { apiFetch } from '../../api/apiFetch';
 
 export interface SessionState {
   active: boolean;
@@ -96,7 +97,7 @@ function notifyBackend(event: 'start' | 'end'): void {
     session_id = localStorage.getItem('buddies-active-session') || '';
     user_id = localStorage.getItem('buddies-entity-id') || '';
   } catch {}
-  fetch(`${CONFIG_SERVER}/session-event`, {
+  apiFetch(`${CONFIG_SERVER}/session-event`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -138,7 +139,7 @@ export function startSession(breakStyle?: string): void {
     active: true,
     startTime: Date.now(),
     endedAt: null,
-    breakStyle,
+    breakStyle: breakStyle || 'pomodoro',
     totalBreaksTaken: 0,
     lastBreakAt: null,
   };
@@ -156,6 +157,11 @@ export function endSession(): void {
   notify();
   fireLifecycle('end');
   notifyBackend('end');
+}
+
+export function resetIdentitySessionState(): void {
+  state = defaultState();
+  notify();
 }
 
 export function takeBreak(): void {

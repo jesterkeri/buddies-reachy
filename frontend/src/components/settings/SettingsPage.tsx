@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useSettings, updateIntegration, updateNotifications, updateAiConfig, updateAgentModel, type IntegrationConfig } from './settingsStore';
 import { getAgentColor, AGENT_NAMES } from '../../types';
 import { CONFIG_SERVER } from '../../api/config';
+import { apiFetch } from '../../api/apiFetch';
 
 const AI_PROVIDERS = [
   { value: 'ollama', label: 'OLLAMA', desc: 'Local models (free)', url: 'http://127.0.0.1:11434/v1', models: ['gemma4', 'gemma3:9b', 'qwen3:8b', 'qwen2.5:7b', 'qwen2.5:14b', 'llama3.3:8b', 'llama3.1:70b', 'deepseek-r1:8b', 'phi-4:14b', 'mistral:7b'], needsKey: false, color: '#F2F4F3' },
@@ -464,7 +465,7 @@ function TestConnectionButton({ provider, apiKey, apiUrl, model }: { provider: s
     setStatus('testing');
     setError('');
     try {
-      const res = await fetch(`${CONFIG_SERVER}/config/test`, {
+      const res = await apiFetch(`${CONFIG_SERVER}/config/test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider, apiKey, apiUrl, model }),

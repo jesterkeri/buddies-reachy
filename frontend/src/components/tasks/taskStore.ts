@@ -51,6 +51,7 @@ export interface Task {
 
 const STORAGE_KEY = 'buddies-tasks';
 import { CONFIG_SERVER } from '../../api/config';
+import { apiFetch } from '../../api/apiFetch';
 
 function migrateTasks(raw: any[]): Task[] {
   return raw.map((t: any) => ({
@@ -78,7 +79,7 @@ function saveTasks(tasks: Task[]): void {
 }
 
 function syncToBackend(tasks: Task[], options?: { resumeTaskIds?: string[] }): void {
-  fetch(`${CONFIG_SERVER}/tasks`, {
+  apiFetch(`${CONFIG_SERVER}/tasks`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(tasks),
@@ -95,7 +96,7 @@ function syncToBackend(tasks: Task[], options?: { resumeTaskIds?: string[] }): v
 }
 
 export async function resumeTask(taskId: string): Promise<void> {
-  const res = await fetch(`${CONFIG_SERVER}/tasks/resume`, {
+  const res = await apiFetch(`${CONFIG_SERVER}/tasks/resume`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ taskId }),
@@ -168,7 +169,7 @@ let bootSyncDone = false;
 
 async function syncFromBackend(): Promise<void> {
   try {
-    const res = await fetch(`${CONFIG_SERVER}/tasks`);
+    const res = await apiFetch(`${CONFIG_SERVER}/tasks`);
     if (res.ok) {
       const json = await res.json();
       const backendTasks = json?.data ?? json;

@@ -19,6 +19,7 @@ import {
 import { getUserEntityId, getAgentColor, type AgentInfo, type ChatMessage, type AgentState, type SecurityAlert } from '../types';
 import { buildRepoContext, buildPinnedFiles, buildDiff } from '../components/session/sessionProjectStore';
 import { registerSessionLifecycle, getSessionState } from '../components/session/sessionStore';
+import { apiFetch } from './apiFetch';
 
 /** Shared query key for autonomous messages — one polling owner, multiple readers. */
 export const AUTONOMOUS_MESSAGES_KEY = ['autonomous-messages'];
@@ -50,6 +51,24 @@ export function useAgents() {
 
 // Cache: agentId → sessionId
 const sessionCache = new Map<string, string>();
+
+export function resetIdentityChatState(): void {
+  sessionCache.clear();
+  for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+    const key = localStorage.key(i);
+    if (key?.startsWith('buddies-chat-')) localStorage.removeItem(key);
+  }
+  allMessages = [];
+  seenMessageIds.clear();
+  activeSessionId = generateSessionId();
+  saveSessionsIndex([{
+    id: activeSessionId,
+    startedAt: Date.now(),
+    messageCount: 0,
+    label: formatSessionLabel(1, Date.now()),
+  }]);
+  localStorage.setItem(ACTIVE_SESSION_KEY, activeSessionId);
+}
 
 async function getOrCreateSession(agentId: string, forceNew = false): Promise<string> {
   if (!forceNew) {
@@ -256,7 +275,7 @@ export function deleteSession(sessionId: string): void {
   // memory artifact (e.g. session ended before P1.6 ever ran); harmless.
   const user_id = getUserEntityId();
   const qs = new URLSearchParams({ user_id }).toString();
-  fetch(`/api/sessions/${encodeURIComponent(sessionId)}?${qs}`, {
+  apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?${qs}`, {
     method: 'DELETE',
   }).catch(() => {});
 }
@@ -276,7 +295,7 @@ export interface StoredSession {
 /** List the user's stored sessions in the 7-day recall window. */
 export async function getStoredSessions(): Promise<{ sessions: StoredSession[]; decrypt_failed: string[] }> {
   const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
-  const res = await fetch(`/api/memory/sessions?${qs}`);
+  const res = await apiFetch(`/api/memory/sessions?${qs}`);
   if (!res.ok) return { sessions: [], decrypt_failed: [] };
   return res.json();
 }
@@ -285,7 +304,7 @@ export async function getStoredSessions(): Promise<{ sessions: StoredSession[]; 
  *  (visible in chat + war-room). Returns the recap text + sessions. */
 export async function recallMemory(): Promise<{ recalled: number; text: string; sessions: StoredSession[] }> {
   const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
-  const res = await fetch(`/api/memory/recall?${qs}`, { method: 'POST' });
+  const res = await apiFetch(`/api/memory/recall?${qs}`, { method: 'POST' });
   if (!res.ok) return { recalled: 0, text: '', sessions: [] };
   return res.json();
 }
@@ -293,7 +312,7 @@ export async function recallMemory(): Promise<{ recalled: number; text: string; 
 /** Forget a single stored session (true-forget; reuses the P1.8 DELETE path). */
 export async function forgetStoredSession(sessionId: string): Promise<void> {
   const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
-  await fetch(`/api/sessions/${encodeURIComponent(sessionId)}?${qs}`, { method: 'DELETE' }).catch(() => {});
+  await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?${qs}`, { method: 'DELETE' }).catch(() => {});
 }
 
 // ── P2.4 / P2.2 — tech profile + dev news (Dev Info tab) ──────────────
@@ -341,7 +360,7 @@ export interface TechProfileSummary {
  *  "couldn't reach backend" instead of falsely claiming "nothing observed". */
 export async function getTechProfileSummary(): Promise<TechProfileSummary> {
   const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
-  const res = await fetch(`/api/tech-profile?${qs}`);
+  const res = await apiFetch(`/api/tech-profile?${qs}`);
   if (!res.ok) throw new Error(`tech-profile fetch failed: HTTP ${res.status}`);
   const body = await res.json();
   return body.summary || body;
@@ -389,7 +408,7 @@ export async function getDevNews(opts: { previewToken: string; refresh?: boolean
   };
   if (opts.refresh) params.refresh = '1';
   const qs = new URLSearchParams(params).toString();
-  const res = await fetch(`/api/dev-news?${qs}`);
+  const res = await apiFetch(`/api/dev-news?${qs}`);
   if (res.status === 409) throw new PreviewStaleError();
   if (!res.ok) throw new Error(`dev-news fetch failed: HTTP ${res.status}`);
   return res.json();
@@ -409,7 +428,7 @@ export interface DevNewsPreview {
  *  server can prove transmission matched disclosure (Codex r3 MAJOR). */
 export async function getDevNewsPreview(): Promise<DevNewsPreview> {
   const qs = new URLSearchParams({ user_id: getUserEntityId() }).toString();
-  const res = await fetch(`/api/dev-news/preview?${qs}`);
+  const res = await apiFetch(`/api/dev-news/preview?${qs}`);
   if (!res.ok) throw new Error(`dev-news preview failed: HTTP ${res.status}`);
   return res.json();
 }
@@ -448,7 +467,7 @@ async function alertJson(res: Response) {
 }
 
 export async function getAlertPreview(): Promise<AlertPreview> {
-  return alertJson(await fetch(`/api/alerts/preview?${alertUserQs()}`));
+  return alertJson(await apiFetch(`/api/alerts/preview?${alertUserQs()}`));
 }
 
 export async function setAlertConsent(opts: {
@@ -456,7 +475,7 @@ export async function setAlertConsent(opts: {
   previewToken?: string;
   privateDeps?: string[];
 }) {
-  return alertJson(await fetch('/api/alerts/consent', {
+  return alertJson(await apiFetch('/api/alerts/consent', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -469,7 +488,7 @@ export async function setAlertConsent(opts: {
 }
 
 export async function startAlertScan(previewToken: string): Promise<{ scan_id: string }> {
-  return alertJson(await fetch('/api/alerts/scan', {
+  return alertJson(await apiFetch('/api/alerts/scan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ user_id: getUserEntityId(), preview_token: previewToken }),
@@ -477,23 +496,23 @@ export async function startAlertScan(previewToken: string): Promise<{ scan_id: s
 }
 
 export async function getAlertScanStatus(scanId: string): Promise<AlertScanStatus> {
-  return alertJson(await fetch(`/api/alerts/scan/${encodeURIComponent(scanId)}`));
+  return alertJson(await apiFetch(`/api/alerts/scan/${encodeURIComponent(scanId)}`));
 }
 
 export async function getAlerts(filter: 'active' | 'history' | 'all' = 'active'):
 Promise<{ alerts: SecurityAlert[]; incomplete_capacity_dropped_recent: number; storage_error?: string; scan?: AlertScanStatus }> {
   const qs = new URLSearchParams({ user_id: getUserEntityId(), filter }).toString();
-  return alertJson(await fetch(`/api/alerts?${qs}`));
+  return alertJson(await apiFetch(`/api/alerts?${qs}`));
 }
 
 export async function acknowledgeAlert(alertId: string) {
-  return alertJson(await fetch(`/api/alerts/${encodeURIComponent(alertId)}/ack?${alertUserQs()}`, {
+  return alertJson(await apiFetch(`/api/alerts/${encodeURIComponent(alertId)}/ack?${alertUserQs()}`, {
     method: 'POST',
   }));
 }
 
 export async function dismissAlert(alertId: string) {
-  return alertJson(await fetch(`/api/alerts/${encodeURIComponent(alertId)}?${alertUserQs()}`, {
+  return alertJson(await apiFetch(`/api/alerts/${encodeURIComponent(alertId)}?${alertUserQs()}`, {
     method: 'DELETE',
   }));
 }
@@ -501,7 +520,7 @@ export async function dismissAlert(alertId: string) {
 export async function getAlertSources(): Promise<{ sources: Record<string, {
   available: boolean; last_attempt: number; last_success?: number; last_error?: string;
 }> }> {
-  return alertJson(await fetch('/api/alerts/sources'));
+  return alertJson(await apiFetch('/api/alerts/sources'));
 }
 
 export function useMessages(viewingSessionId?: string) {

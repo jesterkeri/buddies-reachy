@@ -7,6 +7,7 @@ no persistence, bounded to the last N messages.
 """
 
 import time
+import threading
 import uuid
 
 try:  # P1.3 write-ahead persistence; degrade silently if not yet wired
@@ -16,22 +17,30 @@ except Exception:  # pragma: no cover
 
 _FEED: list[dict] = []
 _MAX = 200
+_SEQ = 0
+_OLDEST_RETAINED_SEQ = 0
+_LOCK = threading.Lock()
 
 
 def publish(frm: str, to: str, content: str, response: str | None = None) -> dict:
     """Add a message to the team feed. `to` == 'User' renders as an agent->user
     bubble; otherwise it's an agent->agent exchange (optional `response`)."""
-    msg = {
-        "id": f"auto-{uuid.uuid4().hex[:10]}",
-        "from": frm,
-        "to": to,
-        "content": content,
-        "timestamp": int(time.time() * 1000),
-    }
-    if response is not None:
-        msg["response"] = response
-    _FEED.append(msg)
-    del _FEED[:-_MAX]
+    global _SEQ, _OLDEST_RETAINED_SEQ
+    with _LOCK:
+        _SEQ += 1
+        msg = {
+            "id": f"auto-{uuid.uuid4().hex[:10]}",
+            "seq": _SEQ,
+            "from": frm,
+            "to": to,
+            "content": content,
+            "timestamp": int(time.time() * 1000),
+        }
+        if response is not None:
+            msg["response"] = response
+        _FEED.append(msg)
+        del _FEED[:-_MAX]
+        _OLDEST_RETAINED_SEQ = int(_FEED[0]["seq"]) if _FEED else _SEQ + 1
     # P1.3 write-ahead: mirror to the encrypted pending log for the active
     # session (no-op if none). Sync write of a small line; negligible cost.
     if pending_log is not None:
@@ -43,8 +52,26 @@ def publish(frm: str, to: str, content: str, response: str | None = None) -> dic
 
 
 def recent(n: int = 100) -> list[dict]:
-    return _FEED[-n:]
+    with _LOCK:
+        return [dict(item) for item in _FEED[-n:]]
+
+
+def feed_window(since_seq: int) -> tuple[list[dict], int, int, bool]:
+    """Return User messages while advancing over every observed feed message."""
+    with _LOCK:
+        snapshot = [dict(item) for item in _FEED]
+        oldest = _OLDEST_RETAINED_SEQ
+        highest = int(snapshot[-1]["seq"]) if snapshot else since_seq
+    messages = [
+        item for item in snapshot
+        if item.get("to") == "User" and int(item.get("seq") or 0) > since_seq
+    ]
+    gap = bool(snapshot) and since_seq > 0 and since_seq < oldest
+    return messages, max(since_seq, highest), oldest, gap
 
 
 def clear() -> None:
-    _FEED.clear()
+    global _OLDEST_RETAINED_SEQ
+    with _LOCK:
+        _FEED.clear()
+        _OLDEST_RETAINED_SEQ = _SEQ + 1

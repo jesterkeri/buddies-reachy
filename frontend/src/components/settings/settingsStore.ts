@@ -94,10 +94,11 @@ function saveState(s: SettingsState): void {
 }
 
 import { CONFIG_SERVER } from '../../api/config';
+import { apiFetch } from '../../api/apiFetch';
 
 // Sync AI config to the backend so agents actually use it
 function syncAiConfigToBackend(aiConfig: AiConfig): void {
-  fetch(`${CONFIG_SERVER}/config`, {
+  apiFetch(`${CONFIG_SERVER}/config`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(aiConfig),
@@ -116,7 +117,7 @@ function syncAiConfigToBackend(aiConfig: AiConfig): void {
 //      after browser data clear) — user must re-enter their keys.
 async function loadAiConfigFromBackend(): Promise<void> {
   try {
-    const res = await fetch(`${CONFIG_SERVER}/config`);
+    const res = await apiFetch(`${CONFIG_SERVER}/config`);
     if (res.ok) {
       const data = await res.json();
       if (data.success && data.data) {

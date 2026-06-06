@@ -10,12 +10,16 @@ agent's reply is returned directly and rendered as Buddy in the UI.
 """
 
 import asyncio
+import hashlib
 import json
+import os
 import re
+import secrets
+import threading
 import uuid
 import time
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -41,6 +45,7 @@ import alerts
 import scan_status
 import watch_loop
 import watch_subscriptions
+import auth
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -83,6 +88,170 @@ def _agent_id(name: str) -> str:
 
 _ID_TO_NAME = {_agent_id(n): n for n in AGENT_NAMES}
 _MODEL_CACHE: dict[str, object] = {}
+_AUTH_CFG: dict | None = None
+_FEED_EPOCH = secrets.token_hex(8)
+_DEVICE_SESSIONS: dict[tuple[str, str], str] = {}
+_DEVICE_SESSION_LOCK = threading.Lock()
+_KNOWN_AGENT_IDS = set(_ID_TO_NAME)
+
+_PUBLIC_CORE_PATHS = {
+    "/api/auth/bootstrap",
+    "/api/auth/nonce",
+    "/api/auth/login",
+}
+_DEVICE_CORE_PATHS = {
+    "/api/messaging/sessions",
+    "/api/reachy/feed",
+    "/api/reachy/speak",
+}
+_BODY_CAPS = {
+    ("POST", "/api/auth/login"): 8 * 1024,
+    ("POST", "/api/auth/logout"): 1024,
+    ("POST", "/api/admin/devices"): 8 * 1024,
+    ("POST", "/api/reachy/speak"): 64 * 1024,
+    ("POST", "/api/agents/{agent_id}/worlds"): 64 * 1024,
+    ("POST", "/api/messaging/sessions"): 64 * 1024,
+    ("POST", "/api/messaging/sessions/{sid}/messages"): 64 * 1024,
+    ("POST", "/api/tech-profile/update"): 256 * 1024,
+    ("POST", "/api/alerts/consent"): 64 * 1024,
+    ("POST", "/api/alerts/scan"): 64 * 1024,
+    ("POST", "/api/alerts/{alert_id}/ack"): 1024,
+    ("POST", "/api/memory/recall"): 1024,
+    ("POST", "/api/director/run"): 1024,
+    ("POST", "/tasks"): 64 * 1024,
+    ("POST", "/tasks/resume"): 64 * 1024,
+    ("POST", "/config"): 64 * 1024,
+    ("POST", "/config/test"): 64 * 1024,
+    ("POST", "/session"): 64 * 1024,
+    ("POST", "/session-event"): 64 * 1024,
+    ("POST", "/onboarding"): 64 * 1024,
+}
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+def _auth_cfg() -> dict:
+    global _AUTH_CFG
+    if _AUTH_CFG is None:
+        _AUTH_CFG = auth.load_config()
+    return _AUTH_CFG
+
+
+def _route_template(req: Request) -> str:
+    route = req.scope.get("route")
+    return str(getattr(route, "path", req.url.path))
+
+
+async def _read_body_capped(req: Request, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in req.stream():
+        total += len(chunk)
+        if total > limit:
+            raise _BodyTooLarge(f"body exceeds limit ({total} > {limit})")
+        if chunk:
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_body_capped_for_route(req: Request) -> bytes:
+    key = (req.method.upper(), _route_template(req))
+    limit = _BODY_CAPS.get(key)
+    if limit is None:
+        raise RuntimeError(f"body cap missing for {key[0]} {key[1]}")
+    return await _read_body_capped(req, limit)
+
+
+async def _json_body(req: Request) -> dict:
+    try:
+        raw = await _read_body_capped_for_route(req)
+    except _BodyTooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    try:
+        value = json.loads(raw or b"{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, "invalid JSON") from exc
+    if not isinstance(value, dict):
+        raise HTTPException(400, "JSON object required")
+    return value
+
+
+def _extract_bearer(req: Request) -> str | None:
+    header = req.headers.get("authorization", "")
+    return header[7:].strip() if header.lower().startswith("bearer ") else None
+
+
+def _require_auth(req: Request) -> tuple[str, str, dict]:
+    claims = getattr(req.state, "auth_claims", None)
+    if not claims or claims.get("typ") != "user":
+        raise HTTPException(401, "user authentication required")
+    return claims["sub"], claims["ent"], claims
+
+
+def _require_auth_or_device(
+    req: Request, *, allowed_device_scopes: set[str]
+) -> tuple[str, str, str, str | None, dict]:
+    claims = getattr(req.state, "auth_claims", None)
+    if not claims:
+        raise HTTPException(401, "authentication required")
+    if claims.get("typ") == "user":
+        return claims["sub"], claims["ent"], "user", None, claims
+    scopes = set(claims.get("scopes") or [])
+    granted = scopes & allowed_device_scopes
+    if not granted:
+        raise HTTPException(403, "device scope denied")
+    return claims["sub"], claims["ent"], "device", sorted(granted)[0], claims
+
+
+def _require_owner_entity(req: Request, user_id: str) -> str:
+    _, entity_id, _ = _require_auth(req)
+    memory._validate_id(user_id, kind="user_id")
+    if user_id != entity_id:
+        raise HTTPException(403, "user_id does not match authenticated identity")
+    return entity_id
+
+
+def _same_origin(req: Request) -> bool:
+    return req.headers.get("origin") == _auth_cfg()["public_origin"]
+
+
+async def _auth_middleware(req: Request, call_next):
+    path = req.url.path
+    is_public = req.app is core_app and path in _PUBLIC_CORE_PATHS
+    if is_public:
+        if req.method not in {"GET", "HEAD", "OPTIONS"} and not _same_origin(req):
+            return JSONResponse(status_code=403, content={"error": "same-origin request required"})
+        return await call_next(req)
+    cookie = req.cookies.get(auth.AUTH_COOKIE_NAME)
+    bearer = _extract_bearer(req)
+    if cookie and bearer:
+        return JSONResponse(status_code=401, content={"error": "ambiguous credentials"})
+    token = bearer or cookie
+    if not token:
+        return JSONResponse(status_code=401, content={"error": "authentication required"})
+    expected_typ = "device" if bearer else "user"
+    try:
+        req.state.auth_claims = auth.verify_session_token(
+            token, _auth_cfg(), auth.get_conn(), expected_typ=expected_typ
+        )
+    except (auth.TokenInvalid, ValueError) as exc:
+        return JSONResponse(status_code=401, content={"error": str(exc)})
+    if expected_typ == "device":
+        device_path = (
+            path in _DEVICE_CORE_PATHS
+            or (
+                path.startswith("/api/messaging/sessions/")
+                and path.endswith("/messages")
+            )
+        )
+        if req.app is not core_app or not device_path:
+            return JSONResponse(status_code=403, content={"error": "device token not allowed on this route"})
+    if cookie and req.method not in {"GET", "HEAD", "OPTIONS"}:
+        if not _same_origin(req) or req.headers.get("x-buddies-csrf") != "1":
+            return JSONResponse(status_code=403, content={"error": "CSRF check failed"})
+    return await call_next(req)
 
 
 def _model(name: str):
@@ -102,8 +271,123 @@ def _set_state(name: str, status: str, task: str | None = None):
 
 # ════════════════════════════ CORE APP (:3000) ════════════════════════════
 core_app = FastAPI(title="buddies-reachy core")
-core_app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
-                        allow_headers=["*"])
+core_app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[os.environ.get("BUDDIES_PUBLIC_ORIGIN", "http://localhost:5173")],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+core_app.middleware("http")(_auth_middleware)
+
+
+@core_app.get("/api/auth/bootstrap")
+async def auth_bootstrap():
+    cfg = _auth_cfg()
+    payload = {
+        "origin": cfg["public_origin"],
+        "chain_allowlist": sorted(cfg["chain_allowlist"]),
+        "domain": cfg["public_origin_parsed"].netloc,
+        "uri": cfg["public_origin"],
+        "cookie_name": auth.AUTH_COOKIE_NAME,
+        "feed_epoch": _FEED_EPOCH,
+    }
+    payload["origin_fingerprint"] = hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode()
+    ).hexdigest()[:16]
+    return payload
+
+
+@core_app.get("/api/auth/nonce")
+async def auth_nonce():
+    return {"nonce": auth.issue_nonce()}
+
+
+@core_app.post("/api/auth/login")
+async def auth_login(req: Request):
+    body = await _json_body(req)
+    try:
+        wallet, _, chain_id = auth.verify_siwe(
+            str(body.get("message") or ""), str(body.get("signature") or ""), _auth_cfg()
+        )
+        claimed = str(body.get("claimed_entity_id") or "").strip() or None
+        result = auth.bind(
+            auth.get_conn(),
+            wallet=wallet,
+            claimed_entity_id=claimed,
+            migration_kind="legacy-local" if claimed else "fresh",
+            owner_env=_auth_cfg().get("owner_env"),
+            fresh_identity=bool(body.get("fresh_identity")),
+        )
+    except auth.BindError as exc:
+        status = 403 if exc.code == "OWNER_LOCKED" else 409
+        return JSONResponse(status_code=status, content={"code": exc.code, "error": str(exc)})
+    except (auth.SiweError, ValueError) as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    result["chain_id"] = chain_id
+    result["entity_id_changed"] = bool(claimed and claimed != result["entity_id"])
+    token = auth.mint_user_token(wallet, result["entity_id"], _auth_cfg())
+    response = JSONResponse(result)
+    response.set_cookie(
+        auth.AUTH_COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=False,
+        path="/",
+        max_age=12 * 60 * 60,
+    )
+    return response
+
+
+@core_app.post("/api/auth/logout")
+async def auth_logout(req: Request):
+    _, _, claims = _require_auth(req)
+    auth.revoke_token(auth.get_conn(), claims["jti"], int(claims["exp"]) * 1000)
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(auth.AUTH_COOKIE_NAME, path="/")
+    return response
+
+
+@core_app.get("/api/auth/me")
+async def auth_me(req: Request):
+    wallet, entity_id, _ = _require_auth(req)
+    return {"wallet": wallet, "entity_id": entity_id, "is_owner": True}
+
+
+@core_app.post("/api/admin/devices")
+async def admin_mint_device(req: Request):
+    wallet, entity_id, _ = _require_auth(req)
+    body = await _json_body(req)
+    try:
+        return auth.mint_device_token(
+            auth.get_conn(),
+            wallet,
+            entity_id,
+            list(body.get("scopes") or []),
+            str(body.get("label") or "Reachy"),
+            _auth_cfg(),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@core_app.get("/api/admin/devices")
+async def admin_list_devices(req: Request):
+    _require_auth(req)
+    return {"devices": auth.list_devices(auth.get_conn())}
+
+
+@core_app.delete("/api/admin/devices/{jti}")
+async def admin_revoke_device(req: Request, jti: str):
+    _require_auth(req)
+    try:
+        memory._validate_id(jti, kind="jti")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not auth.revoke_device(auth.get_conn(), jti):
+        raise HTTPException(404, "device token not found or already revoked")
+    return {"revoked": True, "jti": jti}
 
 
 @core_app.get("/api/agents")
@@ -112,22 +396,44 @@ async def list_agents():
 
 
 @core_app.post("/api/agents/{agent_id}/worlds")
-async def create_world(agent_id: str):
+async def create_world(req: Request, agent_id: str):
+    _require_auth(req)
+    await _json_body(req)
+    if agent_id not in _KNOWN_AGENT_IDS:
+        raise HTTPException(400, "unknown agentId")
     return {}  # no-op: Eliza world artifact
 
 
 @core_app.post("/api/messaging/sessions")
 async def create_session(req: Request):
-    body = await req.json()
+    body = await _json_body(req)
+    wallet, entity_id, typ, _, claims = _require_auth_or_device(
+        req, allowed_device_scopes={"session:create"}
+    )
+    agent_id = str(body.get("agentId") or "")
+    if agent_id not in _KNOWN_AGENT_IDS:
+        raise HTTPException(400, "unknown agentId")
+    if typ == "device":
+        key = (claims["jti"], agent_id)
+        with _DEVICE_SESSION_LOCK:
+            existing = _DEVICE_SESSIONS.get(key)
+            if existing and existing in SESSIONS:
+                return {"sessionId": existing}
+            sid = f"sess-{uuid.uuid4().hex[:12]}"
+            SESSIONS[sid] = {"agentId": agent_id, "userId": entity_id, "messages": [], "deviceJti": claims["jti"]}
+            _DEVICE_SESSIONS[key] = sid
+            return {"sessionId": sid}
     sid = f"sess-{uuid.uuid4().hex[:12]}"
-    SESSIONS[sid] = {"agentId": body.get("agentId"), "userId": body.get("userId"),
-                     "messages": []}
+    SESSIONS[sid] = {"agentId": agent_id, "userId": entity_id, "messages": []}
     return {"sessionId": sid}
 
 
 @core_app.post("/api/messaging/sessions/{sid}/messages")
 async def send_message(sid: str, req: Request):
-    body = await req.json()
+    body = await _json_body(req)
+    _, entity_id, typ, _, claims = _require_auth_or_device(
+        req, allowed_device_scopes={"session:send"}
+    )
     content = (body.get("content") or "").strip()
     # Compact metadata of the connected GitHub repo (no PAT — built client-side
     # from already-fetched data). Injected only for REPO_ACCESS_AGENTS below.
@@ -148,6 +454,10 @@ async def send_message(sid: str, req: Request):
         # and it recreates the session + retries (hooks.ts). A (dict, int) tuple
         # would NOT set the status in FastAPI — must use JSONResponse.
         return JSONResponse(status_code=404, content={"error": "session not found"})
+    if session.get("userId") != entity_id:
+        raise HTTPException(403, "session belongs to another identity")
+    if typ == "device" and session.get("deviceJti") != claims["jti"]:
+        raise HTTPException(403, "session belongs to another device")
 
     # P1.3 write-ahead: record the user's turn before any LLM work.
     pending_log.append_current("chat_user", {"content": content, "session_id": sid})
@@ -339,8 +649,15 @@ async def send_message(sid: str, req: Request):
 
 
 @core_app.get("/api/messaging/sessions/{sid}/messages")
-async def get_messages(sid: str):
+async def get_messages(req: Request, sid: str):
+    _, entity_id, typ, _, claims = _require_auth_or_device(
+        req, allowed_device_scopes={"session:send"}
+    )
     session = SESSIONS.get(sid)
+    if session and session.get("userId") != entity_id:
+        raise HTTPException(403, "session belongs to another identity")
+    if session and typ == "device" and session.get("deviceJti") != claims["jti"]:
+        raise HTTPException(403, "session belongs to another device")
     return {"messages": session["messages"] if session else []}
 
 
@@ -355,7 +672,7 @@ async def get_receipts():
 
 
 @core_app.delete("/api/sessions/{session_id}")
-async def delete_session(session_id: str, user_id: str = ""):
+async def delete_session(req: Request, session_id: str, user_id: str = ""):
     """P1.8 — true-forget endpoint.
 
     Path: DELETE /api/sessions/<session_id>?user_id=<uid>
@@ -366,6 +683,7 @@ async def delete_session(session_id: str, user_id: str = ""):
     """
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
+    _require_owner_entity(req, user_id)
     try:
         result = memory.delete_session(session_id, user_id)
     except ValueError as e:
@@ -441,27 +759,6 @@ def _check_same_origin(req: Request) -> str | None:
     return None
 
 
-class _BodyTooLarge(Exception):
-    pass
-
-
-async def _read_body_capped(req: Request, limit: int) -> bytes:
-    """Read the request body chunk-by-chunk with a running byte counter,
-    raising _BodyTooLarge if it exceeds `limit`. This is the only correct
-    place to enforce a request size limit: Codex r3 — Content-Length headers
-    are absent on chunked transfers, and Starlette has no default body cap.
-    Reject early before allocating the full JSON tree."""
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in req.stream():
-        total += len(chunk)
-        if total > limit:
-            raise _BodyTooLarge(f"body exceeds limit ({total} > {limit})")
-        if chunk:
-            chunks.append(chunk)
-    return b"".join(chunks)
-
-
 @core_app.post("/api/tech-profile/update")
 async def tech_profile_update(req: Request):
     """Receive a connected-repo stack snapshot (browser-built, PAT stays in
@@ -489,6 +786,7 @@ async def tech_profile_update(req: Request):
     snapshot = body.get("snapshot") or {}
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
+    _require_owner_entity(req, user_id)
     try:
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
@@ -528,6 +826,7 @@ async def tech_profile_get(req: Request, user_id: str = ""):
         return JSONResponse(status_code=403, content={"error": deny})
     if not user_id:
         return {"summary": tech_profile.affinity_summary(None)}
+    _require_owner_entity(req, user_id)
     try:
         # Slug-check; reject path traversal and overly long ids.
         memory._validate_id(user_id, kind="user_id")
@@ -546,6 +845,7 @@ async def tech_profile_clear(req: Request, user_id: str = ""):
         return JSONResponse(status_code=403, content={"error": deny})
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
+    _require_owner_entity(req, user_id)
     try:
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
@@ -579,6 +879,7 @@ async def dev_news_preview(req: Request, user_id: str = ""):
     if not user_id:
         return {"terms_used": [], "suppressed_term_count": 0,
                 "profile_present": False}
+    _require_owner_entity(req, user_id)
     try:
         memory._validate_id(user_id, kind="user_id")
     except ValueError as e:
@@ -603,6 +904,7 @@ async def dev_news_get(req: Request, user_id: str = "", refresh: str = "",
         return JSONResponse(status_code=403, content={"error": deny})
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
+    _require_owner_entity(req, user_id)
     try:
         memory._validate_id(user_id, kind="user_id")
     except ValueError as e:
@@ -633,11 +935,13 @@ async def _alerts_json_body(req: Request):
         status_code=400, content={"error": "body must be a JSON object"})
 
 
-def _alerts_validate_user(user_id: str):
+def _alerts_validate_user(user_id: str, req: Request | None = None):
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
     try:
         memory._validate_id(user_id, kind="user_id")
+        if req is not None:
+            _require_owner_entity(req, user_id)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
     return None
@@ -647,7 +951,7 @@ def _alerts_validate_user(user_id: str):
 async def alerts_preview(req: Request, user_id: str = ""):
     if deny := _check_same_origin(req):
         return JSONResponse(status_code=403, content={"error": deny})
-    if invalid := _alerts_validate_user(user_id):
+    if invalid := _alerts_validate_user(user_id, req):
         return invalid
     return await asyncio.to_thread(watch_subscriptions.preview, user_id)
 
@@ -660,7 +964,7 @@ async def alerts_consent(req: Request):
     if isinstance(body, JSONResponse):
         return body
     user_id = str(body.get("user_id") or "").strip()
-    if invalid := _alerts_validate_user(user_id):
+    if invalid := _alerts_validate_user(user_id, req):
         return invalid
     async with watch_loop.user_lock(user_id):
         if body.get("opted_in") is not True:
@@ -701,7 +1005,7 @@ async def alerts_scan(req: Request):
     if isinstance(body, JSONResponse):
         return body
     user_id = str(body.get("user_id") or "").strip()
-    if invalid := _alerts_validate_user(user_id):
+    if invalid := _alerts_validate_user(user_id, req):
         return invalid
     try:
         result = await watch_loop.start_manual_scan(
@@ -734,7 +1038,7 @@ async def alerts_scan_status(req: Request, scan_id: str):
 async def alerts_get(req: Request, user_id: str = "", filter: str = "active"):
     if deny := _check_same_origin(req):
         return JSONResponse(status_code=403, content={"error": deny})
-    if invalid := _alerts_validate_user(user_id):
+    if invalid := _alerts_validate_user(user_id, req):
         return invalid
     rows = await asyncio.to_thread(alerts.list_alerts, user_id, filter)
     envelope = await asyncio.to_thread(alerts.read, user_id)
@@ -751,7 +1055,7 @@ async def alerts_get(req: Request, user_id: str = "", filter: str = "active"):
 async def alerts_ack(req: Request, alert_id: str, user_id: str = ""):
     if deny := _check_same_origin(req):
         return JSONResponse(status_code=403, content={"error": deny})
-    if invalid := _alerts_validate_user(user_id):
+    if invalid := _alerts_validate_user(user_id, req):
         return invalid
     try:
         memory._validate_id(alert_id, kind="alert_id")
@@ -772,7 +1076,7 @@ async def alerts_ack(req: Request, alert_id: str, user_id: str = ""):
 async def alerts_dismiss(req: Request, alert_id: str, user_id: str = ""):
     if deny := _check_same_origin(req):
         return JSONResponse(status_code=403, content={"error": deny})
-    if invalid := _alerts_validate_user(user_id):
+    if invalid := _alerts_validate_user(user_id, req):
         return invalid
     try:
         memory._validate_id(alert_id, kind="alert_id")
@@ -797,11 +1101,12 @@ async def alerts_sources(req: Request):
 
 
 @core_app.get("/api/memory/sessions")
-async def memory_sessions(user_id: str = ""):
+async def memory_sessions(req: Request, user_id: str = ""):
     """List the user's stored sessions in the 7-day recall window (for the
     Settings > 0G MEMORY panel). Decrypts off the event loop."""
     if not user_id:
         return {"sessions": [], "decrypt_failed": []}
+    _require_owner_entity(req, user_id)
     loop = asyncio.get_running_loop()
     sessions, failed = await loop.run_in_executor(
         None, lambda: summarizer.session_summaries(user_id))
@@ -809,12 +1114,13 @@ async def memory_sessions(user_id: str = ""):
 
 
 @core_app.post("/api/memory/recall")
-async def memory_recall(user_id: str = ""):
+async def memory_recall(req: Request, user_id: str = ""):
     """0G RECALL button — read the window and post Chief's recap to the channel
     (shows in chat when a session is live, and in the war-room). Returns the
     sessions so the Settings panel can render them inline too."""
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
+    _require_owner_entity(req, user_id)
     loop = asyncio.get_running_loop()
     sessions, failed = await loop.run_in_executor(
         None, lambda: summarizer.session_summaries(user_id))
@@ -838,10 +1144,45 @@ async def director_status():
     return {"running": director.is_running()}
 
 
+@core_app.get("/api/reachy/feed")
+async def reachy_feed(req: Request, since_seq: int = 0, feed_epoch: str = ""):
+    _require_auth_or_device(req, allowed_device_scopes={"feed:read"})
+    reset = bool(feed_epoch and feed_epoch != _FEED_EPOCH)
+    if reset:
+        since_seq = 0
+    messages, next_since, oldest, gap = channel.feed_window(max(0, since_seq))
+    return {
+        "messages": messages,
+        "next_since_seq": next_since,
+        "oldest_seq": oldest,
+        "gap_detected": gap,
+        "feed_epoch": _FEED_EPOCH,
+        "epoch_reset": reset,
+    }
+
+
+@core_app.post("/api/reachy/speak")
+async def reachy_speak(req: Request):
+    _, _, typ, _, _ = _require_auth_or_device(req, allowed_device_scopes={"tts:invoke"})
+    if typ != "device":
+        raise HTTPException(403, "device token required")
+    body = await _json_body(req)
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "text required")
+    return {"text": text[:4000]}
+
+
 # ═══════════════════════════ CONFIG APP (:3001) ═══════════════════════════
 config_app = FastAPI(title="buddies-reachy config-server")
-config_app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
-                          allow_headers=["*"])
+config_app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[os.environ.get("BUDDIES_PUBLIC_ORIGIN", "http://localhost:5173")],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+config_app.middleware("http")(_auth_middleware)
 
 
 @config_app.get("/autonomous-messages")
@@ -856,11 +1197,13 @@ async def get_tasks():
 
 @config_app.post("/tasks")
 async def post_tasks(req: Request):
+    await _json_body(req)
     return {"ok": True}
 
 
 @config_app.post("/tasks/resume")
 async def resume_task(req: Request):
+    await _json_body(req)
     return {"ok": True}
 
 
@@ -872,11 +1215,13 @@ async def get_config():
 
 @config_app.post("/config")
 async def post_config(req: Request):
+    await _json_body(req)
     return {"success": True}
 
 
 @config_app.post("/config/test")
 async def test_config(req: Request):
+    await _json_body(req)
     return {"success": True}  # SettingsPage checks data.success (Codex MINOR)
 
 
@@ -887,6 +1232,7 @@ async def get_session():
 
 @config_app.post("/session")
 async def post_session(req: Request):
+    await _json_body(req)
     return {"ok": True}
 
 
@@ -905,10 +1251,13 @@ async def session_event(req: Request):
     which writes the encrypted .md to storage and deletes the pending log. Run
     as a background task so a slow (GLM) summary never blocks the frontend.
     """
-    body = await req.json()
+    body = await _json_body(req)
+    _, authenticated_entity, _ = _require_auth(req)
     event = body.get("event")
     session_id = body.get("session_id") or ""
     user_id = body.get("user_id") or ""
+    if user_id != authenticated_entity:
+        raise HTTPException(403, "user_id does not match authenticated identity")
     started_at = body.get("started_at")
     ended_at = body.get("ended_at")
 
@@ -987,6 +1336,8 @@ async def session_event(req: Request):
 
     elif event == "end":
         if session_id and session_id in ACTIVE_SESSIONS:
+            if ACTIVE_SESSIONS[session_id].get("user_id") != authenticated_entity:
+                raise HTTPException(403, "session belongs to another identity")
             ACTIVE_SESSIONS[session_id]["ended_at"] = ended_at
             pending_log.append_current("lifecycle", {"event": "end", "ended_at": ended_at})
             print(f"[session] end sid={session_id[:12]}... ended_at={ended_at}")
@@ -1056,6 +1407,7 @@ async def _pending_retry_worker() -> None:
 
 @config_app.post("/onboarding")
 async def onboarding(req: Request):
+    await _json_body(req)
     return {"ok": True}
 
 
@@ -1063,8 +1415,39 @@ async def onboarding(req: Request):
 _STOP = asyncio.Event()
 
 
+def assert_body_caps_complete() -> None:
+    missing: list[str] = []
+    for app in (core_app, config_app):
+        for route in app.routes:
+            path = getattr(route, "path", "")
+            for method in getattr(route, "methods", set()):
+                if method in {"POST", "PUT", "PATCH"} and (method, path) not in _BODY_CAPS:
+                    missing.append(f"{method} {path}")
+    if missing:
+        raise SystemExit("[auth] body caps missing: " + ", ".join(sorted(missing)))
+
+
+async def _auth_retention_worker() -> None:
+    while not _STOP.is_set():
+        try:
+            await asyncio.wait_for(_STOP.wait(), timeout=6 * 60 * 60)
+        except asyncio.TimeoutError:
+            await asyncio.to_thread(lambda: auth.sweep(auth.get_conn()))
+
+
 @core_app.on_event("startup")
 async def _start_autonomous():
+    cfg = _auth_cfg()
+    conn = auth.get_conn()
+    auth.assert_registry_integrity(conn, cfg.get("owner_env"))
+    state = auth.ensure_enrollment(conn, cfg.get("owner_env"))
+    auth.assert_registry_integrity(conn, cfg.get("owner_env"))
+    auth.sweep(conn)
+    assert_body_caps_complete()
+    if state == "TOKEN_ISSUED":
+        print(f"[auth] enrollment token: {auth.enroll_token_path()}")
+        print("[auth] run: python backend/cli.py enroll --wallet 0x...")
+    asyncio.create_task(_auth_retention_worker())
     tasks = await autonomous.start(_STOP, _model)
     if tasks:
         print(f"[buddies] autonomous loops running ({len(tasks)} tasks)")
@@ -1095,9 +1478,10 @@ async def _start_autonomous():
 
 
 async def run():
-    core = uvicorn.Server(uvicorn.Config(core_app, host="0.0.0.0", port=CORE_PORT,
+    bind_host = _auth_cfg()["bind_host"]
+    core = uvicorn.Server(uvicorn.Config(core_app, host=bind_host, port=CORE_PORT,
                                          log_level="info"))
-    cfg = uvicorn.Server(uvicorn.Config(config_app, host="0.0.0.0", port=CONFIG_PORT,
+    cfg = uvicorn.Server(uvicorn.Config(config_app, host=bind_host, port=CONFIG_PORT,
                                         log_level="info"))
     await asyncio.gather(core.serve(), cfg.serve())
 

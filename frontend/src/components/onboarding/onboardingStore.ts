@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { CONFIG_SERVER } from '../../api/config';
+import { apiFetch } from '../../api/apiFetch';
 
 export interface UserProfile {
   name: string;
@@ -140,7 +141,7 @@ function syncProfileToBackend(): void {
     teamNames: state.teamNames,
     preferences: state.preferences,
   };
-  fetch(`${CONFIG_SERVER}/onboarding`, {
+  apiFetch(`${CONFIG_SERVER}/onboarding`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(profile),

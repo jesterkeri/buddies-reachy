@@ -114,6 +114,7 @@ export interface ProjectSessionState {
 
 const STORAGE_KEY = 'buddies-project-session';
 import { CONFIG_SERVER } from '../../api/config';
+import { apiFetch } from '../../api/apiFetch';
 import { detectStack } from './stackDetect';
 import { getUserEntityId } from '../../types';
 
@@ -177,7 +178,7 @@ let state = loadState();
 // If backend says connected but localStorage is missing repo data, re-fetch from GitHub.
 (async () => {
   try {
-    const res = await fetch(`${CONFIG_SERVER}/session`);
+    const res = await apiFetch(`${CONFIG_SERVER}/session`);
     if (res.ok) {
       const json = await res.json();
       const backend = json?.data;
@@ -826,7 +827,7 @@ export function disconnectRepo(): void {
 async function updateTechProfile(repoFullName: string, primaryLanguage: string): Promise<void> {
   try {
     const snapshot = await detectStack(repoFullName, primaryLanguage);
-    await fetch('/api/tech-profile/update', {
+    await apiFetch('/api/tech-profile/update', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -852,7 +853,7 @@ function syncToBackend(): void {
   // The PAT stays in the browser — all GitHub calls are client-side, so the
   // backend never needs it (Codex MAJOR: don't POST credentials that the server
   // only ignores). Sync just the non-secret connection metadata.
-  fetch(`${CONFIG_SERVER}/session`, {
+  apiFetch(`${CONFIG_SERVER}/session`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

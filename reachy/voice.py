@@ -23,12 +23,15 @@ import re
 import sys
 import time
 import urllib.request
+import urllib.error
+import urllib.parse
 import uuid
 
 from reachy_adapter import ReachyBody
 
 CORE = "http://localhost:3000"
 CONFIG = "http://localhost:3001"
+DEVICE_TOKEN = os.environ.get("BUDDIES_REACHY_DEVICE_TOKEN", "")
 
 # 0G Whisper STT config (optional). If unset, STT falls back to local
 # faster-whisper, and if that's absent too, to typed input.
@@ -89,29 +92,44 @@ def _play_wav(path: str) -> None:
 # ── Backend HTTP (same API the web frontend uses) ──
 
 def _post(url: str, body: dict) -> dict:
+    if not DEVICE_TOKEN:
+        raise RuntimeError("BUDDIES_REACHY_DEVICE_TOKEN is required")
     req = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+        url, data=json.dumps(body).encode(), headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {DEVICE_TOKEN}",
+        },
         method="POST")
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read().decode())
 
 
 def _get(url: str):
-    with urllib.request.urlopen(url, timeout=10) as r:
+    if not DEVICE_TOKEN:
+        raise RuntimeError("BUDDIES_REACHY_DEVICE_TOKEN is required")
+    req = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {DEVICE_TOKEN}"}, method="GET")
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read().decode())
 
 
 def ensure_session() -> str:
-    user_id = f"voice-{uuid.uuid4().hex[:8]}"
-    res = _post(f"{CORE}/api/messaging/sessions", {"agentId": "buddy", "userId": user_id})
+    res = _post(f"{CORE}/api/messaging/sessions", {"agentId": "buddy"})
     return res.get("sessionId") or res.get("data", {}).get("sessionId")
 
 
-def ask_buddy(session_id: str, text: str) -> tuple[str, str]:
-    res = _post(f"{CORE}/api/messaging/sessions/{session_id}/messages",
-                {"content": text, "transport": "http"})
+def ask_buddy(session_id: str, text: str) -> tuple[str, str, str]:
+    try:
+        res = _post(f"{CORE}/api/messaging/sessions/{session_id}/messages",
+                    {"content": text, "transport": "http"})
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        session_id = ensure_session()
+        res = _post(f"{CORE}/api/messaging/sessions/{session_id}/messages",
+                    {"content": text, "transport": "http"})
     ar = res.get("agentResponse") or {}
-    return ar.get("text", ""), ar.get("routedTo", "Buddy")
+    return ar.get("text", ""), ar.get("routedTo", "Buddy"), session_id
 
 
 # ── STT (3D): record mic -> transcribe via 0G Whisper or local faster-whisper ──
@@ -196,7 +214,7 @@ def conversation_loop(engine: str, body: ReachyBody, use_stt: bool = False) -> N
         if not text:
             continue
         body.thinking_idle()                       # bob while the model thinks
-        reply, routed_to = ask_buddy(session, text)
+        reply, routed_to, session = ask_buddy(session, text)
         if routed_to and routed_to != "Buddy":
             body.relay_quote(routed_to)            # 'channel' the specialist, then Buddy
         else:
@@ -207,19 +225,24 @@ def conversation_loop(engine: str, body: ReachyBody, use_stt: bool = False) -> N
 
 def feed_poller(engine: str, body: ReachyBody) -> None:
     """Speak Buddy's proactive messages (break nudges, CRITICAL announcements)."""
-    spoken: set[str] = set()
+    since_seq = 0
+    feed_epoch = ""
     print("[voice] listening to the team feed for Buddy's proactive messages")
     while True:
         try:
-            feed = _get(f"{CONFIG}/autonomous-messages")
+            query = urllib.parse.urlencode({"since_seq": since_seq, "feed_epoch": feed_epoch})
+            payload = _get(f"{CORE}/api/reachy/feed?{query}")
         except Exception:
             time.sleep(3)
             continue
-        for msg in feed:
-            mid = msg.get("id")
-            if mid in spoken:
-                continue
-            spoken.add(mid)
+        new_epoch = payload.get("feed_epoch", "")
+        if feed_epoch and new_epoch != feed_epoch:
+            print("[voice] backend restarted; feed cursor reset")
+        if payload.get("gap_detected"):
+            print("[voice] feed history gap detected; some proactive messages expired")
+        feed_epoch = new_epoch
+        since_seq = int(payload.get("next_since_seq") or since_seq)
+        for msg in payload.get("messages") or []:
             if msg.get("from") == "Buddy" and msg.get("to") == "User":
                 print(f"Buddy (proactive)> {msg.get('content')}")
                 body.play_pose("Buddy")

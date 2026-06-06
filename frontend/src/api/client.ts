@@ -15,6 +15,7 @@
  */
 
 import { getUserEntityId } from '../types';
+import { apiFetch } from './apiFetch';
 
 const BASE = window.location.origin;
 
@@ -31,7 +32,7 @@ async function ensureWorldForUser(agentId: string): Promise<void> {
   if (worldCreated.has(agentId)) return;
   const userId = getUserEntityId();
   try {
-    await fetch(`${BASE}/api/agents/${agentId}/worlds`, {
+    await apiFetch(`${BASE}/api/agents/${agentId}/worlds`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -52,7 +53,7 @@ async function ensureWorldForUser(agentId: string): Promise<void> {
 }
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await apiFetch(`${BASE}${path}`, {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   });
@@ -123,13 +124,16 @@ export async function getMessages(sessionId: string): Promise<any[]> {
 
 export async function getAutonomousMessages(): Promise<any[]> {
   try {
-    const CONFIG_SERVER = `${window.location.protocol}//${window.location.hostname}:3001`;
-    const res = await fetch(`${CONFIG_SERVER}/autonomous-messages`);
+    const res = await apiFetch('/autonomous-messages');
     if (!res.ok) return [];
     return res.json();
   } catch {
     return [];
   }
+}
+
+export function resetWorldCreated(): void {
+  worldCreated.clear();
 }
 
 // ── Agent States ──
