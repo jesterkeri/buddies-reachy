@@ -45,7 +45,7 @@ _ALLOWED_STATUS = frozenset({"todo", "in_progress", "review", "done"})
 _ALLOWED_PRIORITY = frozenset({"P0", "P1", "P2", "P3"})
 
 # RLock so update_task_after_resume can call into write_tasks while it
-# still holds the read+mutate lock without deadlocking. (Codex r? to come.)
+# still holds the read+mutate lock without deadlocking.
 _lock = threading.RLock()
 
 
@@ -302,14 +302,31 @@ def find_task(entity_id: str, task_id: str) -> dict | None:
     return None
 
 
+class ResumePreconditionFailed(Exception):
+    """The task moved (or its updatedAt advanced) between handler snapshot
+    and worker apply; the worker must NOT overwrite newer user state."""
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def update_task_after_resume(
     entity_id: str, task_id: str, *,
     work_entry: dict,
     new_status: str | None = None,
     note: str = "",
+    precondition_updated_at: int | None = None,
+    precondition_statuses: frozenset[str] = frozenset({"todo", "in_progress"}),
 ) -> dict | None:
-    """Append a work entry + optionally transition status. Used by the
-    background /tasks/resume worker after timed_chat returns."""
+    """Append a work entry + optionally transition status.
+
+    Codex r1 MAJOR — guards against overwriting newer user state. If
+    `precondition_updated_at` is provided, the task is only mutated when
+    its current updatedAt still equals that value AND its status is in
+    `precondition_statuses`. On mismatch, raises ResumePreconditionFailed
+    so the worker can record an honest "user moved the task; not applied"
+    receipt without rolling forward.
+    """
     _validate_id(entity_id, kind="user_id")
     safe_tid = _safe_id(task_id)
     if not safe_tid:
@@ -322,6 +339,14 @@ def update_task_after_resume(
         for idx, task in enumerate(current):
             if task["id"] != safe_tid:
                 continue
+            if precondition_updated_at is not None and \
+                    int(task.get("updatedAt") or 0) != precondition_updated_at:
+                raise ResumePreconditionFailed(
+                    f"updatedAt changed ({precondition_updated_at} -> "
+                    f"{task.get('updatedAt')})")
+            if task.get("status") not in precondition_statuses:
+                raise ResumePreconditionFailed(
+                    f"status moved to {task.get('status')!r}")
             updated = dict(task)
             now_ms = _now_ms()
             updated["workOutput"] = (task.get("workOutput") or [])[

@@ -168,3 +168,109 @@ def test_status_history_changes_capped(monkeypatch):
     task_store.write_tasks("alice", [seed])
     stored = task_store.read_tasks("alice")[0]
     assert len(stored["statusHistory"]) == task_store.MAX_STATUS_HISTORY_PER_TASK
+
+
+def test_resume_precondition_blocks_overwrite_when_status_changed(monkeypatch):
+    """Codex r1 MAJOR — user moves task to done while LLM runs; worker
+    must NOT overwrite."""
+    install_storage(monkeypatch)
+    seed = _seed_task("task-race", status="in_progress")
+    task_store.write_tasks("alice", [seed])
+    # Simulate the user advancing the task during the LLM call.
+    current = task_store.read_tasks("alice")
+    current[0]["status"] = "done"
+    current[0]["updatedAt"] = current[0]["updatedAt"] + 1
+    task_store.write_tasks("alice", current)
+
+    snapshot_updated_at = seed["updatedAt"]
+    entry = {
+        "id": "work-race", "agent": "Hawk",
+        "content": "stale work", "timestamp": 1_700_000_005_000,
+    }
+    import pytest
+    with pytest.raises(task_store.ResumePreconditionFailed):
+        task_store.update_task_after_resume(
+            "alice", "task-race",
+            work_entry=entry,
+            new_status="review",
+            precondition_updated_at=snapshot_updated_at)
+    # State unchanged.
+    persisted = task_store.read_tasks("alice")[0]
+    assert persisted["status"] == "done"
+    assert persisted["workOutput"] == []
+
+
+def test_resume_precondition_blocks_overwrite_when_updated_at_advanced(monkeypatch):
+    """Codex r1 MAJOR — user edits something else (note, description),
+    advancing updatedAt without changing status; worker must NOT
+    overwrite."""
+    install_storage(monkeypatch)
+    seed = _seed_task("task-edit-race", status="in_progress")
+    task_store.write_tasks("alice", [seed])
+    snapshot_updated_at = seed["updatedAt"]
+    # User edits the description (status still in_progress).
+    current = task_store.read_tasks("alice")
+    current[0]["description"] = "Updated by user mid-flight."
+    current[0]["updatedAt"] = snapshot_updated_at + 5
+    task_store.write_tasks("alice", current)
+
+    entry = {
+        "id": "work-edit", "agent": "Hawk",
+        "content": "stale", "timestamp": 1_700_000_006_000,
+    }
+    import pytest
+    with pytest.raises(task_store.ResumePreconditionFailed):
+        task_store.update_task_after_resume(
+            "alice", "task-edit-race",
+            work_entry=entry,
+            new_status="review",
+            precondition_updated_at=snapshot_updated_at)
+    persisted = task_store.read_tasks("alice")[0]
+    assert persisted["description"] == "Updated by user mid-flight."
+
+
+def test_resume_precondition_passes_when_unchanged(monkeypatch):
+    install_storage(monkeypatch)
+    seed = _seed_task("task-clear-run", status="in_progress")
+    task_store.write_tasks("alice", [seed])
+    entry = {
+        "id": "work-ok", "agent": "Hawk",
+        "content": "Reviewed merge logic.\nSTATUS: review",
+        "timestamp": 1_700_000_007_000,
+    }
+    updated = task_store.update_task_after_resume(
+        "alice", "task-clear-run",
+        work_entry=entry,
+        new_status="review",
+        precondition_updated_at=seed["updatedAt"])
+    assert updated and updated["status"] == "review"
+    assert len(task_store.read_tasks("alice")[0]["workOutput"]) == 1
+
+
+def test_parse_resume_status_handles_substring_false_positive():
+    """Codex r1 MAJOR — `I found no Blocked: marker.` must not classify
+    as blocked. Only an explicit final STATUS: line counts."""
+    import api
+    text = (
+        "I scanned the diff thoroughly. I found no Blocked: marker in any "
+        "file. Ready for review.\n"
+        "STATUS: review"
+    )
+    status, _ = api._parse_resume_status(text)
+    assert status == "review"
+
+
+def test_parse_resume_status_blocked_line():
+    import api
+    status, note = api._parse_resume_status(
+        "Need the linker output before I can continue.\nSTATUS: blocked")
+    assert status == "in_progress"
+    assert "Blocked" in note
+
+
+def test_parse_resume_status_missing_defaults_to_in_progress():
+    import api
+    status, note = api._parse_resume_status(
+        "Here's my work but I forgot the status line.")
+    assert status == "in_progress"
+    assert "no STATUS line" in note
