@@ -345,6 +345,76 @@ def test_wrong_key_returns_409_through_tasks_endpoint(monkeypatch):
         conn.execute("DELETE FROM users WHERE wallet=?", (wallet,))
 
 
+def test_delete_session_propagates_412_when_locked(monkeypatch):
+    """Codex r2 MAJOR — DELETE /api/sessions/{sid} used to catch
+    Exception broadly and emit 500. Must let MemoryLocked through to
+    the registered handler (412)."""
+    install_storage(monkeypatch)
+    import api
+    import auth
+    import wallet_key
+    wallet_key.clear_all()
+    wallet = "0x" + "a" * 40
+    entity_id = "ent-del-sess"
+    conn = auth.get_conn()
+    import time
+    now_ms = int(time.time() * 1000)
+    with auth.write_transaction(conn):
+        conn.execute(
+            "INSERT OR REPLACE INTO users("
+            "wallet, entity_id, created_at_ms, last_login_at_ms, "
+            "migration_kind, is_owner) VALUES (?,?,?,?,?,1)",
+            (wallet, entity_id, now_ms, now_ms, "fresh"))
+    token = auth.mint_user_token(wallet, entity_id, api._auth_cfg())
+    client = TestClient(api.core_app)
+    # No key cached — delete_session calls _load_tombstone_session_ids
+    # → _read_all → wallet_key.get(entity_id) → MemoryLocked.
+    res = client.delete(
+        f"/api/sessions/sess-x?user_id={entity_id}",
+        cookies={auth.AUTH_COOKIE_NAME: token},
+        headers={"Origin": "http://localhost:5173",
+                 "X-Buddies-CSRF": "1"})
+    assert res.status_code == 412, res.text
+    assert res.json()["code"] == "MEMORY_LOCKED"
+    with auth.write_transaction(conn):
+        conn.execute("DELETE FROM users WHERE wallet=?", (wallet,))
+
+
+def test_tech_profile_update_propagates_412_when_locked(monkeypatch):
+    """Codex r2 MAJOR — /api/tech-profile/update used to swallow
+    MemoryLocked into 500. Must let it through to 412."""
+    install_storage(monkeypatch)
+    import api
+    import auth
+    import wallet_key
+    wallet_key.clear_all()
+    wallet = "0x" + "b" * 40
+    entity_id = "ent-tp-update"
+    conn = auth.get_conn()
+    import time
+    now_ms = int(time.time() * 1000)
+    with auth.write_transaction(conn):
+        conn.execute(
+            "INSERT OR REPLACE INTO users("
+            "wallet, entity_id, created_at_ms, last_login_at_ms, "
+            "migration_kind, is_owner) VALUES (?,?,?,?,?,1)",
+            (wallet, entity_id, now_ms, now_ms, "fresh"))
+    token = auth.mint_user_token(wallet, entity_id, api._auth_cfg())
+    client = TestClient(api.core_app)
+    snapshot = {"repoFullName": "owner/test", "deps": [
+        {"ecosystem": "npm", "name": "react", "version": "16.0.0"}]}
+    res = client.post(
+        "/api/tech-profile/update",
+        json={"user_id": entity_id, "snapshot": snapshot},
+        cookies={auth.AUTH_COOKIE_NAME: token},
+        headers={"Origin": "http://localhost:5173",
+                 "X-Buddies-CSRF": "1"})
+    assert res.status_code == 412, res.text
+    assert res.json()["code"] == "MEMORY_LOCKED"
+    with auth.write_transaction(conn):
+        conn.execute("DELETE FROM users WHERE wallet=?", (wallet,))
+
+
 def test_412_unlock_message_resolves_wallet_via_users_table(monkeypatch):
     """The handler looks up the wallet from auth.users when the
     storage layer raises MemoryLocked(entity_id). The response body

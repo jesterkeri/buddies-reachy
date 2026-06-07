@@ -951,6 +951,10 @@ async def delete_session(req: Request, session_id: str, user_id: str = ""):
     except ValueError as e:
         # Malformed id (Codex CRITICAL validator) — client error, not a 500.
         return JSONResponse(status_code=400, content={"error": str(e)})
+    except (MemoryLocked, WrongKey):
+        # Commit B Codex r2 MAJOR — let the registered exception
+        # handlers map these to 412 / 409 instead of 500-ing here.
+        raise
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 
@@ -1045,6 +1049,10 @@ async def tech_profile_update(req: Request):
             None, lambda: tech_profile.update_from_repo(user_id, snapshot))
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+    except (MemoryLocked, WrongKey):
+        # Commit B Codex r2 MAJOR — registered exception handlers
+        # map these to 412 / 409.
+        raise
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
 
@@ -1824,6 +1832,12 @@ async def _pending_retry_worker() -> None:
         current = pending_log.current()  # the live in-progress session, if any
         for o in orphans:
             sid, uid = o.get("session_id", ""), o.get("user_id", "")
+            # Commit B Codex r2 MINOR — mirror the boot-loop guards.
+            # A locked orphan re-tries on the next interval after the
+            # user unlocks (no log spam); a wrong-key orphan needs
+            # operator review and must NEVER be auto-finalized.
+            if o.get("locked") or o.get("wrong_key"):
+                continue
             if uid and sid != current and sid not in _FINALIZING:
                 print(f"[memory] retrying pending finalize sid={sid[:12]}...")
                 asyncio.create_task(_finalize_in_background(
