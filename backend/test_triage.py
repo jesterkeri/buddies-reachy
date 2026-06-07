@@ -1,0 +1,157 @@
+"""Bundle 4 — triage tests.
+
+route() ladder, is_task_intent helper, and the LLM fallback prompt /
+parser pair. The LLM call itself is driven by api.py; here we just
+verify the inputs and outputs to triage's helpers are correct.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+import triage
+from agents.prompts import AGENT_NAMES
+
+
+# --- route() ---
+
+def test_route_returns_three_tuple():
+    """Bundle 4 — route() now exposes the ambiguous flag for the LLM
+    fallback caller."""
+    result = triage.route("hello")
+    assert isinstance(result, tuple)
+    assert len(result) == 3
+
+
+def test_route_explicit_at_mention():
+    agent, explicit, ambiguous = triage.route("@Hawk review my contract")
+    assert agent == "Hawk"
+    assert explicit is True
+    assert ambiguous is False
+
+
+def test_route_bare_name():
+    agent, explicit, ambiguous = triage.route("Chief, what's up?")
+    assert agent == "Chief"
+    assert explicit is True
+    assert ambiguous is False
+
+
+def test_route_keyword_inferred_not_explicit():
+    # "contract" is one of Hawk's domain keywords; the user didn't name
+    # Hawk so it's inferred (explicit=False) and not ambiguous.
+    agent, explicit, ambiguous = triage.route(
+        "Please review this Solidity contract for reentrancy.")
+    assert agent in AGENT_NAMES
+    assert explicit is False
+    assert ambiguous is False
+
+
+def test_route_ambiguous_falls_back_to_buddy():
+    agent, explicit, ambiguous = triage.route("k")
+    assert agent == "Buddy"
+    assert explicit is False
+    assert ambiguous is True
+
+
+# --- is_task_intent ---
+
+def test_is_task_intent_track_this():
+    intent, title = triage.is_task_intent(
+        "Hey track this: fix the auth race condition.")
+    assert intent is True
+    assert "fix the auth race condition" in title.lower()
+
+
+def test_is_task_intent_remind_me_to():
+    intent, title = triage.is_task_intent("remind me to bump 0G models tomorrow")
+    assert intent is True
+    assert title.startswith("bump 0G models")
+
+
+def test_is_task_intent_add_to_my_tasks():
+    intent, title = triage.is_task_intent(
+        "Audit Pillar 3 wiring. Add this to my tasks.")
+    assert intent is True
+    assert "Audit Pillar 3 wiring" in title
+
+
+def test_is_task_intent_todo_prefix():
+    intent, title = triage.is_task_intent("TODO: write the migration script")
+    assert intent is True
+    assert "write the migration script" in title.lower()
+
+
+def test_is_task_intent_no_trigger_returns_false():
+    intent, title = triage.is_task_intent("just chatting about the weather")
+    assert intent is False
+    assert title == ""
+
+
+def test_is_task_intent_word_boundary_avoids_false_positive():
+    """`attract this` must not match `track this`."""
+    intent, _ = triage.is_task_intent("attract this customer")
+    assert intent is False
+
+
+def test_is_task_intent_trigger_only_returns_empty_title():
+    """User typed JUST the trigger with no payload; caller should treat
+    empty title as no-op rather than creating a blank task."""
+    intent, title = triage.is_task_intent("track this")
+    assert intent is True
+    assert title == ""
+
+
+def test_is_task_intent_handles_none():
+    intent, title = triage.is_task_intent("")
+    assert intent is False
+    assert title == ""
+
+
+def test_is_task_intent_truncates_long_title():
+    long_payload = "do this thing " * 50  # ~700 chars
+    intent, title = triage.is_task_intent(f"track this: {long_payload}")
+    assert intent is True
+    assert len(title) <= 160
+
+
+# --- LLM fallback helpers ---
+
+def test_build_fallback_prompt_lists_all_agents():
+    prompt = triage.build_fallback_prompt("ambiguous user message")
+    for name in AGENT_NAMES:
+        assert name in prompt
+    assert "ambiguous user message" in prompt
+
+
+def test_parse_fallback_choice_exact_match():
+    assert triage.parse_fallback_choice("Hawk") == "Hawk"
+
+
+def test_parse_fallback_choice_strips_punctuation_and_quotes():
+    assert triage.parse_fallback_choice("`Hawk`.") == "Hawk"
+    assert triage.parse_fallback_choice('"Bounty Hunter"') == "Bounty Hunter"
+
+
+def test_parse_fallback_choice_case_insensitive():
+    assert triage.parse_fallback_choice("hawk") == "Hawk"
+    assert triage.parse_fallback_choice("BUDDY") == "Buddy"
+
+
+def test_parse_fallback_choice_multiline_takes_first_match():
+    text = "Reasoning: because XYZ\nHawk\nDone."
+    assert triage.parse_fallback_choice(text) == "Hawk"
+
+
+def test_parse_fallback_choice_returns_none_for_unknown():
+    assert triage.parse_fallback_choice("RandomAgentName") is None
+    assert triage.parse_fallback_choice("") is None
+    assert triage.parse_fallback_choice(None) is None
+
+
+def test_parse_fallback_choice_custom_agent_list():
+    assert triage.parse_fallback_choice("X", agents=["X", "Y"]) == "X"
+    assert triage.parse_fallback_choice("Z", agents=["X", "Y"]) is None

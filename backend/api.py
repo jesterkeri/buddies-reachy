@@ -490,7 +490,26 @@ async def send_message(sid: str, req: Request):
     # Triage: explicit @mention/name -> that agent answers AS itself; inferred or
     # untagged -> Buddy receptionist relays. The frontend's findTargetAgent uses
     # the same rule, so the displayed author matches who actually answers.
-    target, explicit = triage.route(content)
+    target, explicit, ambiguous = triage.route(content)
+    # Bundle 4 — Step-3 LLM fallback. When the keyword ladder dead-ends to
+    # Buddy with no signal, ask Chief's model for a one-line classification.
+    # Reach for the LLM only on substantive messages so trivial greetings
+    # don't burn a call. Failure or non-matching output keeps Buddy.
+    if ambiguous and len(content.strip()) >= 24:
+        try:
+            classifier_cfg = _model("Chief")
+            choice_text, _ = await timed_chat(
+                classifier_cfg,
+                triage.build_fallback_prompt(content),
+                system=("You are a routing classifier. Output ONLY one of: "
+                        + ", ".join(AGENT_NAMES) + "."),
+                max_tokens=32)
+            picked = triage.parse_fallback_choice(choice_text)
+            if picked and picked != "Buddy":
+                target = picked
+                # Still not explicit -> Buddy will relay.
+        except Exception:
+            pass  # fall through to Buddy default
     call_agent, call_kind = target, "chat"
     try:
         cfg = _model(target)
@@ -659,6 +678,38 @@ async def send_message(sid: str, req: Request):
                         "error", 0, call_kind)
         return {"agentResponse": {"text": f"({call_agent} is unavailable: {e})",
                                   "responseId": f"err-{uuid.uuid4().hex[:8]}"}}
+
+    # Bundle 4 — Pillar ④ Chief auto-trigger. If the user's message carries
+    # a "track this" intent, Chief opens a task on their behalf. Best-
+    # effort: a storage failure or oversize blob never blocks the chat
+    # reply. The task is assigned to whichever specialist the message was
+    # already routed to (or Chief himself for routed-to-Buddy turns) so
+    # the auto-trigger respects the triage decision.
+    intent, title = triage.is_task_intent(content)
+    if intent and title:
+        assignee = target if target != "Buddy" else "Chief"
+        now_ms = int(_now() * 1000)
+        task = {
+            "id": f"task-{uuid.uuid4().hex[:12]}",
+            "title": title,
+            "status": "todo",
+            "priority": "P2",
+            "createdBy": "Chief",
+            "assignee": assignee,
+            "createdAt": now_ms,
+            "updatedAt": now_ms,
+            "workOutput": [],
+            "discussion": [],
+            "statusHistory": [],
+        }
+        try:
+            await asyncio.to_thread(
+                task_store.append_task, session["userId"], task)
+            channel.publish(
+                "Chief", "Team",
+                f"Tracked: \"{title}\" (assigned to {assignee}).")
+        except Exception as exc:
+            print(f"[chief-auto-trigger] append_task failed: {exc}")
 
     rid = f"resp-{uuid.uuid4().hex[:10]}"
     session["messages"].append({"id": rid, "from": "Buddy", "content": reply,

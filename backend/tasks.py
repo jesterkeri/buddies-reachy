@@ -305,6 +305,16 @@ def write_tasks(entity_id: str, raw_list: Any) -> dict:
     }
 
 
+def append_task(entity_id: str, task: dict) -> dict:
+    """Read + append + write atomically. Used by Chief's auto-trigger
+    when the message handler detects a task-creation intent. Holds the
+    RLock through read + write so a concurrent write_tasks can't lose
+    the appended entry."""
+    with _lock:
+        current = read_tasks(entity_id)
+        return write_tasks(entity_id, current + [task])
+
+
 def find_task(entity_id: str, task_id: str) -> dict | None:
     safe = _safe_id(task_id)
     if not safe:
