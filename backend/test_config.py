@@ -17,6 +17,10 @@ _VARS_TO_CLEAR = [
     "OG_KEY", "OG_BASE_URL", "OG_MODEL",
     "OG_KEY_CHIEF", "OG_BASE_URL_CHIEF", "OG_MODEL_CHIEF",
     "OG_KEY_HAWK", "OG_BASE_URL_HAWK", "OG_MODEL_HAWK",
+    "OG_KEY_RADAR", "OG_BASE_URL_RADAR", "OG_MODEL_RADAR",
+    "OG_KEY_BOUNTY_HUNTER", "OG_BASE_URL_BOUNTY_HUNTER",
+    "OG_MODEL_BOUNTY_HUNTER",
+    "OG_KEY_BUDDY", "OG_BASE_URL_BUDDY", "OG_MODEL_BUDDY",
 ]
 
 
@@ -115,6 +119,21 @@ def test_direct_sdk_per_agent_overrides_shared(monkeypatch):
     assert hawk.api_key == "hawk-specific"
     assert hawk.model == "gpt-oss-120b"
     assert chief.api_key == "shared-key"  # fell back
+
+
+def test_router_mode_bounty_hunter_slug(monkeypatch):
+    """Codex r1 NIT — verify the slug transform works under Router mode
+    too. Production slug logic is shared, but explicit coverage prevents
+    a future refactor from silently breaking the multi-word agent."""
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("OG_ROUTER_KEY", "router-key")
+    monkeypatch.setenv("OG_ROUTER_BASE_URL", "https://router.example/v1")
+    monkeypatch.setenv("OG_MODEL_BOUNTY_HUNTER", "gpt-oss-120b")
+
+    cfg = config.load_model_config("Bounty Hunter")
+    assert cfg.api_key == "router-key"
+    assert cfg.base_url == "https://router.example/v1"
+    assert cfg.model == "gpt-oss-120b"
 
 
 def test_direct_sdk_bounty_hunter_slug(monkeypatch):
