@@ -77,7 +77,11 @@ def _safe_str(value: Any, *, max_len: int = MAX_STRING_LEN) -> str:
 def _safe_agent_name(value: Any) -> str:
     if not isinstance(value, str):
         return ""
-    cleaned = value.strip()
+    # Codex r2 MINOR — module invariant claims every string field is
+    # neutralized; the allow-list below would already reject `END_...`
+    # because of the colons/braces, but run the neutralizer first so the
+    # invariant holds unconditionally.
+    cleaned = neutralize_fence_markers(value).strip()
     if not cleaned or len(cleaned) > MAX_AGENT_NAME_LEN:
         return ""
     # Allow letters/digits/space/underscore/hyphen so existing agent names
@@ -92,7 +96,7 @@ def _safe_id(value: Any) -> str:
     backend-created entries. Permit either; reject anything weird."""
     if not isinstance(value, str):
         return ""
-    cleaned = value.strip()
+    cleaned = neutralize_fence_markers(value).strip()
     if not cleaned or len(cleaned) > 128:
         return ""
     if not all(c.isalnum() or c in ("-", "_") for c in cleaned):
@@ -166,22 +170,31 @@ def _normalize_task(raw: Any) -> dict | None:
     updated_at = _safe_int_ms(raw.get("updatedAt"))
     if not created_at or not updated_at:
         return None
+    # Codex r2 MAJOR — a non-list value (e.g. `"workOutput": {}`) used to
+    # raise TypeError on slicing and 500 the /tasks endpoint. Coerce
+    # non-lists to [] before slicing so malformed input drops cleanly.
+    raw_work = raw.get("workOutput")
+    raw_disc = raw.get("discussion")
+    raw_hist = raw.get("statusHistory")
     work = [
         entry for entry in (
             _normalize_work_entry(item)
-            for item in (raw.get("workOutput") or [])[:MAX_WORKOUTPUT_PER_TASK]
+            for item in (raw_work if isinstance(raw_work, list) else [])
+                [:MAX_WORKOUTPUT_PER_TASK]
         ) if entry
     ]
     discussion = [
         entry for entry in (
             _normalize_discussion(item)
-            for item in (raw.get("discussion") or [])[:MAX_DISCUSSION_PER_TASK]
+            for item in (raw_disc if isinstance(raw_disc, list) else [])
+                [:MAX_DISCUSSION_PER_TASK]
         ) if entry
     ]
     status_history = [
         entry for entry in (
             _normalize_status_change(item)
-            for item in (raw.get("statusHistory") or [])[:MAX_STATUS_HISTORY_PER_TASK]
+            for item in (raw_hist if isinstance(raw_hist, list) else [])
+                [:MAX_STATUS_HISTORY_PER_TASK]
         ) if entry
     ]
     out: dict = {

@@ -1288,19 +1288,25 @@ async def resume_task(req: Request):
 
 
 _STATUS_RE = __import__("re").compile(
-    r"^\s*STATUS:\s*(todo|in_progress|review|blocked)\s*$",
-    __import__("re").IGNORECASE | __import__("re").MULTILINE)
+    r"\s*STATUS:\s*(todo|in_progress|review|blocked)\s*",
+    __import__("re").IGNORECASE)
 
 
 def _parse_resume_status(text: str) -> tuple[str, str]:
     """Codex r1 MAJOR — substring 'blocked:' matching misclassifies
-    sentences like 'I found no Blocked: marker.' Parse only an explicit
-    final STATUS: line; default to in_progress on absence (conservative —
-    keeps the task as work-in-progress rather than declaring it done)."""
-    matches = list(_STATUS_RE.finditer(text or ""))
-    if not matches:
+    sentences like 'I found no Blocked: marker.' Codex r2 MAJOR — a
+    MULTILINE finditer also accepted STATUS lines anywhere in the body
+    (e.g. inside a code fence or an example). Only the LAST non-empty
+    line counts, fullmatch-only. Defaults to in_progress on absence —
+    conservative — keeps the task as work-in-progress rather than
+    declaring it done."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
         return "in_progress", "no STATUS line; defaulting to in_progress"
-    raw = matches[-1].group(1).lower()
+    match = _STATUS_RE.fullmatch(lines[-1])
+    if not match:
+        return "in_progress", "no STATUS line; defaulting to in_progress"
+    raw = match.group(1).lower()
     if raw == "blocked":
         return "in_progress", "agent reported Blocked"
     if raw == "todo":
@@ -1338,8 +1344,12 @@ async def _run_task_resume(
             "you cannot proceed without external input."
         )
         cfg = _model(assignee)
+        # Codex r2 MAJOR — chat.py defaults max_tokens=2000 and documents
+        # the GLM-5 reasoning workaround; an override of 1200 used to
+        # silently return empty content on reasoning models. Inherit the
+        # default.
         text, latency = await timed_chat(
-            cfg, prompt, system=SYSTEM_PROMPTS[assignee], max_tokens=1200)
+            cfg, prompt, system=SYSTEM_PROMPTS[assignee])
         receipts.record(assignee, cfg.model, "ok", latency, "task_resume")
         decision_status, note = _parse_resume_status(text)
         work_entry = {
