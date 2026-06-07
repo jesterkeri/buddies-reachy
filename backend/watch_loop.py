@@ -595,9 +595,20 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
         #      commit a candidate for a version the user no longer has
         #   2. drop existing OSV alert instances whose triple is no
         #      longer in the profile (so they resolve naturally)
+        # Bundle 3 r5 MAJOR — apply the SAME private-opt-in filter that
+        # `run_scan` applies before phase A, otherwise a user who
+        # withdrew private consent during the scan window has their
+        # private-dep candidates kept (and existing private-dep
+        # instances retained) here in phase B.
+        private_opt_ins = set(sub.get("consented_private_deps") or [])
+        current_queries = [
+            q for q in queries
+            if not q.get("likely_private")
+            or q["identity"] in private_opt_ins
+        ]
         current_triples: set[tuple[str, str]] = {
             (str(q.get("identity") or ""), str(q.get("version") or ""))
-            for q in queries
+            for q in current_queries
         }
 
         envelope, prev_root = alerts._read_with_meta(user_id)

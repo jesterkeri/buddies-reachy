@@ -820,6 +820,83 @@ def test_phase_b_drops_candidates_for_versions_not_in_current_profile(
         "stale react@16 instance must resolve when user upgraded to react@18"
 
 
+def test_phase_b_drops_private_dep_candidate_when_consent_withdrawn(
+        monkeypatch):
+    """Bundle 3 r5 MAJOR — phase B's current_triples must filter by
+    consented_private_deps, mirroring run_scan's pre-phase-A filter.
+    Otherwise a user who withdraws private opt-in during the scan
+    window keeps committing private-dep candidates.
+
+    Setup: profile has a likely_private npm scoped package; the user
+    has withdrawn private opt-in by the time phase B runs.
+    Expected: phase-A stale candidate is dropped (not in current
+    filtered triples); existing private-dep OSV instance resolves.
+    """
+    install_storage(monkeypatch)
+    watch_loop._withdrawal_check_log.clear()
+
+    monkeypatch.setattr(watch_subscriptions, "is_denied", lambda uid: False)
+    monkeypatch.setattr(
+        watch_subscriptions, "read",
+        lambda uid: {"opted_in": True,
+                     "last_consented_fingerprint": "fp",
+                     # Empty private opt-in list — consent withdrawn.
+                     "consented_private_deps": []})
+    monkeypatch.setattr(
+        watch_subscriptions, "profile_queries",
+        lambda profile: [{
+            "identity": "npm:@private/foo", "version": "1.0.0",
+            "name": "@private/foo", "ecosystem": "npm",
+            "likely_private": True,
+            "repo_full_names": ["o/secret"],
+        }])
+    monkeypatch.setattr(
+        watch_subscriptions, "identity_fingerprint", lambda queries: "fp")
+    import tech_profile
+    monkeypatch.setattr(tech_profile, "read_profile", lambda uid: {})
+
+    # Seed an existing OSV alert for the private dep.
+    envelope = alerts._empty("alice")
+    envelope["alerts"] = [_row_with_dep(
+        "npm", "@private/foo", "fp-priv", "GHSA-priv")]
+    envelope["alerts"][0]["affected_instances"] = [{
+        "version": "1.0.0", "repo_full_names": ["o/secret"],
+        "last_seen_ms": 1, "stale": False,
+        "severity_per_instance": "high",
+    }]
+    with tech_profile._profile_lock:
+        envelope_meta, prev_root = alerts._read_with_meta("alice")
+        alerts.commit_locked(
+            "alice", envelope, "seed-priv",
+            prev_root=prev_root,
+            prev_hash=alerts.semantic_hash(envelope_meta),
+            prev_commit_id=envelope_meta.get("commit_id") or "")
+
+    # Phase A built BEFORE consent withdrawal — supplies a stale
+    # candidate for the now-unconsented private dep.
+    stale_candidate = _row_with_dep(
+        "npm", "@private/foo", "fp-priv-stale", "GHSA-priv")
+    stale_candidate["affected_instances"] = [{
+        "version": "1.0.0", "repo_full_names": ["o/secret"],
+        "last_seen_ms": 5, "stale": False,
+        "severity_per_instance": "high",
+    }]
+    phase_a = {
+        "fetched_at_ms": 10,
+        "query_results": [],
+        "successful": set(),
+        "candidates": [stale_candidate],
+        "withdrawals": {},
+        "checkpoint": {},
+    }
+    result = watch_loop._phase_b_sync("alice", "scan-priv", "fp", phase_a)
+    assert result["status"] == "completed", result
+    rows = alerts.read("alice").get("alerts") or []
+    assert len(rows) == 1
+    assert rows[0]["status"] == "resolved", \
+        "private dep without consent must NOT keep its OSV instance"
+
+
 def test_go_modules_preserve_case_under_collision_merge():
     """Codex r4 CRITICAL — Go module paths are case-sensitive. Two distinct
     modules sharing an advisory alias must NOT collapse."""
