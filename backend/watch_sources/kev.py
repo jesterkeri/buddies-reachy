@@ -203,6 +203,17 @@ def scan_user(user_id: str) -> dict:
             # set inside the lock makes that drift impossible.
             profile_now = tech_profile.read_profile(user_id)
             aliases_now = _service_aliases(profile_now)
+            # Bundle 3 r3 MAJOR — empty-to-nonempty service drift. If we
+            # SKIPPED the feed fetch because initial_aliases was empty
+            # but the user added services before we acquired the lock,
+            # `entries` is empty AND `aliases_now` is non-empty. The
+            # resolve loop would then mark every prior KEV row resolved
+            # WITHOUT any feed evidence. Abort instead; the next
+            # scheduled scan will fetch the feed and catch up.
+            if aliases_now and not initial_aliases:
+                return {"status": "consent_drift",
+                        "reason": "services added during fetch window; "
+                                  "no feed evidence available this scan"}
             matches: list[tuple[str, dict]] = []
             if aliases_now:
                 for entry in entries:

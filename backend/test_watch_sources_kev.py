@@ -397,3 +397,82 @@ def test_service_change_during_fetch_uses_current_aliases(monkeypatch):
 # (see `test_service_change_during_fetch_uses_current_aliases` above).
 # The dep-fingerprint drift assertion no longer applies — KEV uses
 # current aliases regardless of dep-fp state.
+
+
+def test_empty_to_nonempty_service_drift_aborts(monkeypatch):
+    """Bundle 3 r3 MAJOR — if initial_aliases is empty we skip the feed
+    fetch. But if the user adds a service before we acquire the lock,
+    aliases_now is non-empty AND entries is empty → the resolve loop
+    would mark every prior KEV row resolved without ANY feed evidence.
+    Abort with consent_drift instead; next scheduled scan will catch up.
+    """
+    install_storage(monkeypatch)
+    kev.clear_for_tests()
+    # Seed a prior active KEV row directly into the envelope; profile
+    # starts EMPTY (no services).
+    _seed_profile_with_services("alice", [])
+    _opt_in("alice")
+    envelope = alerts._empty("alice")
+    envelope["alerts"] = [{
+        "id": "kev-prior", "fingerprint": "kev-prior",
+        "osv_primary_id": "KEV-CVE-PRIOR",
+        "aliases": ["CVE-PRIOR"], "ecosystem": "service",
+        "dep_name": "openssl",
+        "status": "active", "source_status": "available",
+        "severity": "high",
+        "detected_at_ms": alerts.now_ms(),
+        "updated_at_ms": alerts.now_ms(),
+        "acked": False, "dismissed": False,
+        "affected_instances": [{
+            "version": "n/a", "repo_full_names": [],
+            "last_seen_ms": alerts.now_ms(),
+            "stale": False, "severity_per_instance": "high",
+        }],
+        "source_url": "https://nvd.nist.gov/...",
+        "raw_evidence": {}, "evidence_revisions": [],
+        "merge_provenance": [], "redirected_from": [],
+    }]
+    with tech_profile._profile_lock:
+        envelope_meta, prev_root = alerts._read_with_meta("alice")
+        alerts.commit_locked(
+            "alice", envelope, "seed-kev",
+            prev_root=prev_root,
+            prev_hash=alerts.semantic_hash(envelope_meta),
+            prev_commit_id=envelope_meta.get("commit_id") or "")
+
+    # Simulate the race: under-lock profile gets openssl added.
+    real_read_profile = tech_profile.read_profile
+    call_count = {"n": 0}
+    def _switch_profile(user_id):
+        call_count["n"] += 1
+        if call_count["n"] >= 2:
+            p = real_read_profile(user_id) or {}
+            p = dict(p)
+            p["services"] = {
+                "openssl": {"sources": [{
+                    "repo": "owner/test",
+                    "detected_via": "config-file",
+                    "evidence": "config_file",
+                    "last_seen": 0, "first_seen": 0,
+                }]},
+            }
+            return p
+        return real_read_profile(user_id)
+    monkeypatch.setattr(tech_profile, "read_profile", _switch_profile)
+
+    # Feed must NOT be fetched (initial aliases were empty).
+    class _NoCallClient:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def get(self, *a, **kw):
+            raise AssertionError("feed must not be fetched")
+    monkeypatch.setattr(
+        kev.httpx, "Client", lambda **kw: _NoCallClient())
+
+    result = kev.scan_user("alice")
+    assert result["status"] == "consent_drift"
+    # Prior KEV row UNCHANGED — no false-resolve without evidence.
+    rows = alerts.read("alice").get("alerts") or []
+    assert len(rows) == 1
+    assert rows[0]["status"] == "active", \
+        "prior KEV row must NOT resolve without feed evidence"

@@ -298,11 +298,6 @@ def scan_user(user_id: str) -> dict:
             return {"status": "opted_out"}
         profile = tech_profile.read_profile(user_id)
         all_queries = watch_subscriptions.profile_queries(profile)
-        # Bundle 3 r1 MAJOR — capture the identity fingerprint at fetch
-        # time so the commit-time recheck can detect dependency-set
-        # drift.
-        expected_identity_fp = watch_subscriptions.identity_fingerprint(
-            all_queries)
         private_opt_ins = set(sub.get("consented_private_deps") or [])
         queries = [
             q for q in all_queries
@@ -310,6 +305,14 @@ def scan_user(user_id: str) -> dict:
             and (not q.get("likely_private")
                  or q["identity"] in private_opt_ins)
         ][:MAX_QUERIES]
+        # Bundle 3 r3 MAJOR — use execution_fingerprint (includes
+        # versions) on the FILTERED query set so a same-identity version
+        # drift (e.g. react@16 → react@18) is caught. The r1 fix used
+        # identity_fingerprint which ignores versions; a user upgrading
+        # a dep during the fetch window would still see a stale
+        # "react@16 outdated" alert committed.
+        expected_execution_fp = watch_subscriptions.execution_fingerprint(
+            queries)
         if not queries:
             return {"status": "completed", "alerts_added": 0,
                     "alerts_total": 0, "queries": 0}
@@ -367,20 +370,31 @@ def scan_user(user_id: str) -> dict:
 
         # Commit: upsert by fingerprint, leave OSV / KEV rows untouched.
         with tech_profile._profile_lock:
-            # Bundle 3 r1 MAJOR — recheck consent + identity drift under
-            # the lock. If the user opted out or the dependency set
-            # changed during the fetch window, abort the commit.
+            # Bundle 3 r1 + r3 MAJOR — recheck consent + EXECUTION
+            # (identity + version) drift under the lock. Rebuild the
+            # filtered query set from the current profile + opt-in to
+            # match what `expected_execution_fp` was computed against
+            # at fetch time. If the user opted out OR any dep's version
+            # changed, abort the commit.
             sub_now = watch_subscriptions.read(user_id)
             if (watch_subscriptions.is_denied(user_id)
                     or not sub_now.get("opted_in")):
                 return {"status": "opted_out"}
             profile_now = tech_profile.read_profile(user_id)
-            current_identity_fp = watch_subscriptions.identity_fingerprint(
-                watch_subscriptions.profile_queries(profile_now))
-            if current_identity_fp != expected_identity_fp:
+            private_opt_ins_now = set(
+                sub_now.get("consented_private_deps") or [])
+            queries_now = [
+                q for q in watch_subscriptions.profile_queries(profile_now)
+                if q["ecosystem"] in ("npm", "pypi")
+                and (not q.get("likely_private")
+                     or q["identity"] in private_opt_ins_now)
+            ][:MAX_QUERIES]
+            current_execution_fp = watch_subscriptions.execution_fingerprint(
+                queries_now)
+            if current_execution_fp != expected_execution_fp:
                 return {"status": "consent_drift",
-                        "expected": expected_identity_fp,
-                        "current": current_identity_fp}
+                        "expected": expected_execution_fp,
+                        "current": current_execution_fp}
 
             envelope, prev_root = alerts._read_with_meta(user_id)
             if envelope.get("_read_error"):
