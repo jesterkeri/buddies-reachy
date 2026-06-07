@@ -178,26 +178,30 @@ def _best_effort_unpin(home: Path, legacy_key: bytes | None) -> tuple[int, int]:
     except Exception as exc:
         print(f"[cutover] storage_client unavailable; skipping unpin ({exc})")
         return 0, 0
-    attempted = failed = 0
-    # The journals that carry root_hashes follow the same NDJSON shape:
-    # each line decrypts to a JSON dict with at least {"root_hash": "..."}.
-    # We probe every ndjson file under the encrypted-journal modules and
-    # call delete() on any root_hash we can extract.
-    journal_modules = (
-        "index", "tombstones", "pending_tombstones",
-        "tech_profile_index", "alert_audit")
-    for module in journal_modules:
+    attempted = failed = decrypt_failed = 0
+    # Bundle 3 Codex r1 MAJOR-3 — AAD labels are NOT
+    # f"{module}:{user_id}"; they're the actual labels each module
+    # registered. Audited from each module's _aad helper.
+    journal_aad_prefix = {
+        "index":                "index",       # memory.py
+        "tombstones":           "tomb",        # memory.py
+        "pending_tombstones":   "pendtomb",    # memory.py
+        "tech_profile_index":   "techidx",     # tech_profile.py
+        "alert_audit":          "alertaudit",  # alerts.py
+    }
+    for module, aad_prefix in journal_aad_prefix.items():
         base = home / module
         if not base.exists():
             continue
         for path in sorted(base.rglob("*.ndjson")):
             user_id = path.stem
-            aad = f"{module}:{user_id}".encode()
+            aad = f"{aad_prefix}:{user_id}".encode()
             try:
                 lines = path.read_text(encoding="utf-8").splitlines()
             except Exception as exc:
                 print(f"[cutover] skip unreadable {path}: {exc}")
                 continue
+            file_decrypt_failed = 0
             for raw_line in lines:
                 raw_line = raw_line.strip()
                 if not raw_line:
@@ -207,7 +211,7 @@ def _best_effort_unpin(home: Path, legacy_key: bytes | None) -> tuple[int, int]:
                     plaintext = _legacy_decrypt(blob, aad, legacy_key)
                     record = json.loads(plaintext)
                 except Exception:
-                    # Many journal formats wrap differently; just probe.
+                    file_decrypt_failed += 1
                     continue
                 root_hash = (record.get("root_hash") or
                              record.get("rootHash"))
@@ -219,6 +223,18 @@ def _best_effort_unpin(home: Path, legacy_key: bytes | None) -> tuple[int, int]:
                 except Exception as exc:
                     failed += 1
                     print(f"[cutover] unpin failed for {root_hash}: {exc}")
+            if file_decrypt_failed:
+                # Surface decrypt failures per-file instead of swallowing
+                # them — otherwise the user thinks unpin had nothing to
+                # do when in fact we never decrypted anything.
+                print(f"[cutover] {path}: {file_decrypt_failed} lines failed "
+                      f"to decrypt under aad={aad_prefix}:<uid>")
+                decrypt_failed += file_decrypt_failed
+    if decrypt_failed:
+        print(f"[cutover] WARNING — {decrypt_failed} journal lines failed "
+              f"to decrypt with the legacy key. This usually means the "
+              f"AAD label in this script is stale relative to the module "
+              f"that wrote the file; investigate before --apply.")
     return attempted, failed
 
 
@@ -255,10 +271,29 @@ def _clear_verifiers(home: Path) -> int:
         conn.close()
 
 
+def _git_sha() -> str:
+    """Best-effort git SHA for the cutover marker. Empty string on any
+    failure (the script must work outside a git checkout)."""
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True, text=True, timeout=2)
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _write_marker(home: Path) -> Path:
     marker = home / ".wallet_key_v1_cutover"
-    marker.write_text(json.dumps(
-        {"ts_ms": int(time.time() * 1000), "version": 1}), encoding="utf-8")
+    marker.write_text(json.dumps({
+        "ts_ms": int(time.time() * 1000),
+        "version": 1,
+        "git_sha": _git_sha(),
+    }), encoding="utf-8")
     return marker
 
 

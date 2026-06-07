@@ -199,3 +199,60 @@ def test_unauthenticated_returns_401_or_403():
         json={"signature": _sign(acct, wallet_key.message_for(acct.address))},
         headers=_UNSAFE_HEADERS)
     assert res.status_code in (401, 403)
+
+
+def test_device_token_rejected(monkeypatch):
+    """Bundle 4 Codex r1 NIT — wallet derive is owner-only. A device
+    token (Reachy scope) submitting a signature must fail because the
+    derive handler uses _require_auth (user-only)."""
+    acct = Account.create()
+    entity_id = _entity_for(acct.address)
+    # Mint a device token by hand against the bound owner. The token's
+    # `typ` claim is "device"; _require_auth rejects anything that's not
+    # "user".
+    import jwt
+    cfg = api._auth_cfg()
+    now_s = int(__import__("time").time())
+    device_token = jwt.encode(
+        {
+            "iss": auth.AUTH_ISSUER,
+            "aud": auth.DEVICE_AUDIENCE,
+            "typ": "device",
+            "sub": acct.address.lower(),
+            "entity_id": entity_id,
+            "scopes": ["session:send"],
+            "iat": now_s,
+            "exp": now_s + 3600,
+            "jti": "test-device-jti",
+        },
+        cfg["secret"],
+        algorithm="HS256",
+    )
+    client = TestClient(api.core_app)
+    res = client.post(
+        "/api/encryption/derive",
+        json={"signature": _sign(acct, wallet_key.message_for(acct.address))},
+        cookies={auth.AUTH_COOKIE_NAME: device_token},
+        headers=_UNSAFE_HEADERS,
+    )
+    # _require_auth raises 401 on non-user tokens. Either 401 or 403
+    # is correct rejection; what matters is the handler did NOT run.
+    assert res.status_code in (401, 403)
+    assert wallet_key.is_unlocked(entity_id) is False
+
+
+def test_probe_endpoint_absent_without_env_flag():
+    """The probe endpoint is registered ONLY when BUDDIES_PROBE=1 is
+    set at import time. In normal tests the env flag is not set, so
+    the route must 404."""
+    # Probe endpoint was not registered because BUDDIES_PROBE wasn't
+    # "1" when api.py imported. Asserting absence ensures probe code
+    # NEVER ships in normal builds.
+    acct = Account.create()
+    cookies = _user_cookie(acct.address)
+    client = TestClient(api.core_app)
+    res = client.post(
+        "/api/_probe/wallet-compat",
+        json={"signature": "0xabcd", "browser_session_id": "x"},
+        cookies=cookies, headers=_UNSAFE_HEADERS)
+    assert res.status_code == 404

@@ -48,7 +48,7 @@ import watch_loop
 import watch_subscriptions
 import auth
 import wallet_key
-from encryption_errors import MemoryLocked
+from encryption_errors import MemoryLocked, CryptoStorageError
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -134,6 +134,7 @@ _BODY_CAPS = {
                                        # the same payload with dropped-entry headroom.
     ("POST", "/tasks/resume"): 1024,
     ("POST", "/api/encryption/derive"): 4 * 1024,   # #58 — signature only
+    ("POST", "/api/_probe/wallet-compat"): 4 * 1024,   # #58 — probe gated by env
     ("POST", "/config"): 64 * 1024,
     ("POST", "/config/test"): 64 * 1024,
     ("POST", "/session"): 64 * 1024,
@@ -440,9 +441,19 @@ async def encryption_derive(req: Request):
     candidate_verifier = wallet_key.verifier_for(derived)
     conn = auth.get_conn()
     now_ms = int(time.time() * 1000)
-    existing = auth.read_wallet_verifier(conn, wallet)
+    try:
+        existing = auth.read_wallet_verifier(conn, wallet)
+    except CryptoStorageError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"error": str(exc), "code": "CRYPTO_STORAGE_ERROR"})
     if existing is None:
-        auth.write_wallet_verifier(conn, wallet, candidate_verifier, now_ms)
+        try:
+            auth.write_wallet_verifier(conn, wallet, candidate_verifier, now_ms)
+        except CryptoStorageError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={"error": str(exc), "code": "CRYPTO_STORAGE_ERROR"})
         verifier_status = "first_time"
     else:
         if not wallet_key.verifiers_match(existing, candidate_verifier):
@@ -507,8 +518,21 @@ if os.environ.get("BUDDIES_PROBE") == "1":
 @core_app.exception_handler(MemoryLocked)
 async def _memory_locked_handler(_req: Request, exc: MemoryLocked):
     """Translate uncaught MemoryLocked at any storage call site into a
-    412 with the exact unlock_message the wallet needs to sign."""
+    412 with the exact unlock_message the wallet needs to sign.
+
+    Bundle 4 r1 MAJOR — storage modules typically raise with only
+    entity_id; resolve the wallet via auth.users so the response always
+    carries the canonical unlock_message. Falls back to empty strings
+    only if the entity isn't bound (which would be a genuine config
+    error, not a normal lock state).
+    """
     wallet = exc.wallet or ""
+    if not wallet and exc.entity_id:
+        try:
+            wallet = auth.lookup_wallet_by_entity(
+                auth.get_conn(), exc.entity_id) or ""
+        except Exception:
+            wallet = ""
     return JSONResponse(
         status_code=412,
         content={
@@ -517,6 +541,13 @@ async def _memory_locked_handler(_req: Request, exc: MemoryLocked):
             "wallet": wallet,
             "unlock_message": wallet_key.message_for(wallet) if wallet else "",
         })
+
+
+@core_app.exception_handler(CryptoStorageError)
+async def _crypto_storage_error_handler(_req: Request, exc: CryptoStorageError):
+    return JSONResponse(
+        status_code=503,
+        content={"error": str(exc), "code": "CRYPTO_STORAGE_ERROR"})
 
 
 @core_app.post("/api/admin/devices")

@@ -207,14 +207,30 @@ def write_transaction(conn: sqlite3.Connection):
         raise
 
 
+def lookup_wallet_by_entity(conn: sqlite3.Connection, entity_id: str) -> str | None:
+    """#58 — resolve wallet from entity_id. Used by the MemoryLocked
+    412 handler so it can return the canonical unlock_message even
+    when the raising code path (storage modules) only knows entity_id.
+    Returns lowercase 0x address or None if the entity isn't bound."""
+    row = conn.execute(
+        "SELECT wallet FROM users WHERE entity_id=?", (entity_id,)
+    ).fetchone()
+    return str(row[0]).lower() if row else None
+
+
 def read_wallet_verifier(conn: sqlite3.Connection, wallet: str) -> bytes | None:
     """#58 — return the stored 32-byte verifier for `wallet`, or None on
-    first unlock. Caller is responsible for constant-time compare via
-    `wallet_key.verifiers_match`."""
-    row = conn.execute(
-        "SELECT verifier FROM wallet_key_verifiers WHERE wallet=?",
-        (wallet.lower(),),
-    ).fetchone()
+    first unlock. Raises CryptoStorageError on SQLite failure so the API
+    layer can map to 503 instead of leaking a raw OperationalError."""
+    from encryption_errors import CryptoStorageError
+    try:
+        row = conn.execute(
+            "SELECT verifier FROM wallet_key_verifiers WHERE wallet=?",
+            (wallet.lower(),),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise CryptoStorageError(
+            f"wallet_key_verifiers read failed: {exc}") from exc
     return bytes(row[0]) if row else None
 
 
@@ -223,13 +239,19 @@ def write_wallet_verifier(conn: sqlite3.Connection, wallet: str,
     """#58 — insert-only. Existing rows are NEVER updated; a mismatch on
     subsequent unlock is the caller's job to surface as 409, not a write
     path. This keeps the verifier immutable per wallet and makes
-    forensics easier."""
-    with write_transaction(conn):
-        conn.execute(
-            "INSERT INTO wallet_key_verifiers(wallet,verifier,created_at_ms) "
-            "VALUES (?,?,?) ON CONFLICT(wallet) DO NOTHING",
-            (wallet.lower(), verifier, created_at_ms),
-        )
+    forensics easier. SQLite failures raise CryptoStorageError so the
+    API maps to 503."""
+    from encryption_errors import CryptoStorageError
+    try:
+        with write_transaction(conn):
+            conn.execute(
+                "INSERT INTO wallet_key_verifiers(wallet,verifier,created_at_ms) "
+                "VALUES (?,?,?) ON CONFLICT(wallet) DO NOTHING",
+                (wallet.lower(), verifier, created_at_ms),
+            )
+    except sqlite3.Error as exc:
+        raise CryptoStorageError(
+            f"wallet_key_verifiers write failed: {exc}") from exc
 
 
 def _meta(conn: sqlite3.Connection, key: str) -> str | None:
