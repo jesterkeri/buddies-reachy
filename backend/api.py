@@ -688,7 +688,10 @@ async def send_message(sid: str, req: Request):
     intent, title = triage.is_task_intent(content)
     if intent and title:
         assignee = target if target != "Buddy" else "Chief"
-        now_ms = int(_now() * 1000)
+        # Bundle 4 r1 MAJOR — _now() already returns ms. Multiplying by
+        # 1000 produced ~1.78e15, which _safe_int_ms rejects (cap is
+        # 10**14), so EVERY auto-triggered task silently dropped.
+        now_ms = _now()
         task = {
             "id": f"task-{uuid.uuid4().hex[:12]}",
             "title": title,

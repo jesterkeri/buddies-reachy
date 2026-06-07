@@ -347,6 +347,39 @@ def test_append_task_to_empty_list(monkeypatch):
     assert stored[0]["id"] == "task-first"
 
 
+def test_append_task_stores_chief_auto_trigger_shape(monkeypatch):
+    """Bundle 4 r1 MAJOR regression — the api.py auto-trigger task
+    shape with ms timestamps must round-trip through append_task
+    without _safe_int_ms rejecting the timestamps. Earlier the
+    handler multiplied by 1000 again, producing nanosecond-scale
+    values that _safe_int_ms (cap 10**14) silently dropped."""
+    install_storage(monkeypatch)
+    import time
+    ms = int(time.time() * 1000)
+    chief_task = {
+        "id": "task-auto-001",
+        "title": "fix the auth race condition",
+        "status": "todo",
+        "priority": "P2",
+        "createdBy": "Chief",
+        "assignee": "Hawk",
+        "createdAt": ms,
+        "updatedAt": ms,
+        "workOutput": [],
+        "discussion": [],
+        "statusHistory": [],
+    }
+    result = task_store.append_task("alice", chief_task)
+    assert result["stored"] == 1, (
+        "ms timestamps must survive normalization; if this fails the "
+        "auto-trigger silently drops every created task")
+    stored = task_store.read_tasks("alice")
+    assert len(stored) == 1
+    assert stored[0]["createdAt"] == ms
+    assert stored[0]["updatedAt"] == ms
+    assert stored[0]["createdBy"] == "Chief"
+
+
 def test_append_task_drops_malformed_task(monkeypatch):
     """append_task funnels through write_tasks which normalizes; a
     malformed task drops without raising."""
