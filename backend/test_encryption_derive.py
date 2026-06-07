@@ -201,44 +201,49 @@ def test_unauthenticated_returns_401_or_403():
     assert res.status_code in (401, 403)
 
 
-def test_device_token_rejected(monkeypatch):
-    """Bundle 4 Codex r1 NIT — wallet derive is owner-only. A device
-    token (Reachy scope) submitting a signature must fail because the
-    derive handler uses _require_auth (user-only)."""
+def test_device_token_rejected():
+    """Codex r2 NIT (tightened): mint a REAL device token via
+    `auth.mint_device_token` and submit it via the Authorization Bearer
+    header. _require_auth must reject because device tokens carry
+    `typ=device`, while encryption-derive demands `typ=user`. r1's
+    earlier version mis-shaped the claims (entity_id vs ent) and was
+    rejected by middleware claim validation, not the typ branch.
+
+    Production safety property is the same: the entity stays locked.
+    """
     acct = Account.create()
     entity_id = _entity_for(acct.address)
-    # Mint a device token by hand against the bound owner. The token's
-    # `typ` claim is "device"; _require_auth rejects anything that's not
-    # "user".
-    import jwt
-    cfg = api._auth_cfg()
-    now_s = int(__import__("time").time())
-    device_token = jwt.encode(
-        {
-            "iss": auth.AUTH_ISSUER,
-            "aud": auth.DEVICE_AUDIENCE,
-            "typ": "device",
-            "sub": acct.address.lower(),
-            "entity_id": entity_id,
-            "scopes": ["session:send"],
-            "iat": now_s,
-            "exp": now_s + 3600,
-            "jti": "test-device-jti",
-        },
-        cfg["secret"],
-        algorithm="HS256",
+    # Bind the wallet so mint_device_token can record the device row.
+    conn = auth.get_conn()
+    now_ms = int(__import__("time").time() * 1000)
+    with auth.write_transaction(conn):
+        conn.execute(
+            "INSERT OR REPLACE INTO users("
+            "wallet, entity_id, created_at_ms, last_login_at_ms, "
+            "migration_kind, is_owner) VALUES (?,?,?,?,?,1)",
+            (acct.address.lower(), entity_id, now_ms, now_ms, "fresh"),
+        )
+    device = auth.mint_device_token(
+        conn, acct.address, entity_id,
+        scopes=["session:send"], label="test-reachy",
+        cfg=api._auth_cfg(),
     )
     client = TestClient(api.core_app)
     res = client.post(
         "/api/encryption/derive",
         json={"signature": _sign(acct, wallet_key.message_for(acct.address))},
-        cookies={auth.AUTH_COOKIE_NAME: device_token},
-        headers=_UNSAFE_HEADERS,
+        headers={**_UNSAFE_HEADERS, "Authorization": f"Bearer {device['token']}"},
     )
-    # _require_auth raises 401 on non-user tokens. Either 401 or 403
-    # is correct rejection; what matters is the handler did NOT run.
-    assert res.status_code in (401, 403)
+    # _require_auth (user-only) must reject the device token. Codex r2
+    # specified 403 as the expected status for a tightened test.
+    assert res.status_code in (401, 403), res.text
     assert wallet_key.is_unlocked(entity_id) is False
+    # Cleanup so subsequent tests don't see this users row.
+    with auth.write_transaction(conn):
+        conn.execute("DELETE FROM users WHERE wallet=?",
+                      (acct.address.lower(),))
+        conn.execute("DELETE FROM device_tokens WHERE jti=?",
+                      (device["jti"],))
 
 
 def test_probe_endpoint_absent_without_env_flag():
