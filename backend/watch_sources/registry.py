@@ -68,7 +68,12 @@ def _parse_major(version: str | None) -> int | None:
 
 def fetch_npm(client: httpx.Client, name: str) -> dict:
     """Return {latest, deprecated, error}. Never raises; errors surface
-    via the error field so a single bad package can't fail the batch."""
+    via the error field so a single bad package can't fail the batch.
+
+    Bundle 3 r2 MINOR — parsing the response shape lives INSIDE the try
+    so a malformed body (e.g. a 200 returning a JSON list) returns an
+    error instead of aborting the whole scan with an AttributeError.
+    """
     if not _npm_limiter.acquire(time.monotonic() + TIMEOUT_SECONDS):
         return {"error": "rate-limit"}
     try:
@@ -76,13 +81,21 @@ def fetch_npm(client: httpx.Client, name: str) -> dict:
         # the @ kept literal but the / must encode to %2F per npm spec.
         encoded = name.replace("/", "%2F")
         data = _read_json(client.get(f"{NPM_BASE}/{encoded}"))
+        if not isinstance(data, dict):
+            return {"error": "npm response not a JSON object"}
+        dist_tags = data.get("dist-tags") or {}
+        if not isinstance(dist_tags, dict):
+            return {"error": "npm dist-tags not a JSON object"}
+        latest = str(dist_tags.get("latest") or "")
+        versions = data.get("versions") or {}
+        if not isinstance(versions, dict):
+            return {"error": "npm versions not a JSON object"}
+        latest_meta = versions.get(latest) or {}
+        if not isinstance(latest_meta, dict):
+            latest_meta = {}
+        deprecated = latest_meta.get("deprecated")
     except Exception as exc:
         return {"error": str(exc)[:240]}
-    dist_tags = data.get("dist-tags") or {}
-    latest = str(dist_tags.get("latest") or "")
-    versions = data.get("versions") or {}
-    latest_meta = versions.get(latest) or {}
-    deprecated = latest_meta.get("deprecated")
     return {
         "latest": latest,
         "deprecated": str(deprecated) if deprecated else "",
@@ -90,27 +103,43 @@ def fetch_npm(client: httpx.Client, name: str) -> dict:
 
 
 def fetch_pypi(client: httpx.Client, name: str) -> dict:
-    """Return {latest, yanked, yanked_reason, error}. Never raises."""
+    """Return {latest, yanked, yanked_reason, error}. Never raises.
+
+    Bundle 3 r2 MINOR — parsing inside the try; type-check the response
+    shape so a malformed PyPI body doesn't escape as AttributeError.
+    """
     if not _pypi_limiter.acquire(time.monotonic() + TIMEOUT_SECONDS):
         return {"error": "rate-limit"}
     try:
         data = _read_json(client.get(f"{PYPI_BASE}/{name}/json"))
+        if not isinstance(data, dict):
+            return {"error": "pypi response not a JSON object"}
+        info = data.get("info") or {}
+        if not isinstance(info, dict):
+            return {"error": "pypi info not a JSON object"}
+        latest = str(info.get("version") or "")
+        releases = data.get("releases") or {}
+        if not isinstance(releases, dict):
+            return {"error": "pypi releases not a JSON object"}
+        release_files = releases.get(latest) or []
+        if not isinstance(release_files, list):
+            release_files = []
+        # Coerce each entry — a non-dict entry shouldn't break the
+        # yanked-all check.
+        release_files = [f for f in release_files if isinstance(f, dict)]
+        yanked = bool(release_files) and all(
+            bool(f.get("yanked")) for f in release_files)
+        yanked_reason = ""
+        if yanked:
+            # Prefer an explicit reason if any file carries one; PEP 592
+            # makes this per-file but reasons usually match within a
+            # release.
+            for entry in release_files:
+                if entry.get("yanked_reason"):
+                    yanked_reason = str(entry["yanked_reason"])[:240]
+                    break
     except Exception as exc:
         return {"error": str(exc)[:240]}
-    info = data.get("info") or {}
-    latest = str(info.get("version") or "")
-    releases = data.get("releases") or {}
-    release_files = releases.get(latest) or []
-    yanked = bool(release_files) and all(
-        bool(f.get("yanked")) for f in release_files)
-    yanked_reason = ""
-    if yanked:
-        # Prefer an explicit reason if any file carries one; PEP 592 makes
-        # this per-file but the reasons typically match within a release.
-        for entry in release_files:
-            if entry.get("yanked_reason"):
-                yanked_reason = str(entry["yanked_reason"])[:240]
-                break
     return {
         "latest": latest,
         "yanked": yanked,
@@ -291,32 +320,42 @@ def scan_user(user_id: str) -> dict:
         # rate-limited / 5xx / network-error lookup must NOT be allowed
         # to resolve a prior alert; only a successful lookup that
         # returns "no longer flagged" counts as resolution evidence.
+        # Bundle 3 r2 MAJOR — fetch ONCE per (ecosystem, name) and expand
+        # across all versions of that dep. Previously a per-version loop
+        # could see fp marked successful from one version's success while
+        # another version's fetch failed, dropping the failed version's
+        # affected_instance entry from the upsert. One fetch per dep
+        # means a dep is either fully refreshed OR fully preserved.
+        by_dep: dict[tuple[str, str], list[dict]] = {}
+        for query in queries:
+            by_dep.setdefault(
+                (query["ecosystem"], query["name"]), []).append(query)
         successful_fps: set[str] = set()
         try:
             with httpx.Client(timeout=TIMEOUT_SECONDS,
                               follow_redirects=False) as client:
-                for query in queries:
-                    if query["ecosystem"] == "npm":
-                        lookup = fetch_npm(client, query["name"])
+                for (eco, name), version_queries in by_dep.items():
+                    if eco == "npm":
+                        lookup = fetch_npm(client, name)
                         if lookup.get("error"):
                             npm_ok = False
                             continue
                     else:  # pypi
-                        lookup = fetch_pypi(client, query["name"])
+                        lookup = fetch_pypi(client, name)
                         if lookup.get("error"):
                             pypi_ok = False
                             continue
-                    fp = _fingerprint(query["ecosystem"], query["name"])
-                    successful_fps.add(fp)
-                    severity, reason = _severity_for_outdated(
-                        query["ecosystem"], query["version"],
-                        lookup.get("latest") or "",
-                        lookup.get("deprecated") or "",
-                        bool(lookup.get("yanked")))
-                    if severity == "unknown":
-                        continue
-                    new_rows.append(_normalize_alert(
-                        query, lookup, fetched_at, severity, reason))
+                    successful_fps.add(_fingerprint(eco, name))
+                    for query in version_queries:
+                        severity, reason = _severity_for_outdated(
+                            eco, query["version"],
+                            lookup.get("latest") or "",
+                            lookup.get("deprecated") or "",
+                            bool(lookup.get("yanked")))
+                        if severity == "unknown":
+                            continue
+                        new_rows.append(_normalize_alert(
+                            query, lookup, fetched_at, severity, reason))
         finally:
             scan_status.set_source(SOURCE_ID_NPM, available=npm_ok)
             scan_status.set_source(SOURCE_ID_PYPI, available=pypi_ok)

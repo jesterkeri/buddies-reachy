@@ -389,6 +389,103 @@ def test_coalesce_two_versions_same_dep_unions_instances(monkeypatch):
         "both versions must appear in affected_instances"
 
 
+def test_fetch_npm_returns_error_on_non_dict_body(monkeypatch):
+    """Bundle 3 r2 MINOR — a 200 returning a JSON list must NOT abort
+    the scan with AttributeError. fetch_npm should return {"error":...}."""
+    class _ListClient:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def get(self, url, *a, **kw):
+            class _R:
+                status_code = 200
+                content = b"[1,2,3]"
+                def raise_for_status(self): pass
+                def json(self): return [1, 2, 3]
+            return _R()
+    result = registry.fetch_npm(_ListClient(), "weird-package")
+    assert "error" in result
+    assert "not a JSON object" in result["error"]
+
+
+def test_fetch_pypi_returns_error_on_non_dict_body(monkeypatch):
+    class _ListClient:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def get(self, url, *a, **kw):
+            class _R:
+                status_code = 200
+                content = b"[1,2,3]"
+                def raise_for_status(self): pass
+                def json(self): return [1, 2, 3]
+            return _R()
+    result = registry.fetch_pypi(_ListClient(), "weird-package")
+    assert "error" in result
+    assert "not a JSON object" in result["error"]
+
+
+def test_partial_fetch_failure_preserves_prior_versions(monkeypatch):
+    """Bundle 3 r2 MAJOR — fetch is now ONCE per (eco, name) instead of
+    per (eco, name, version). If the single fetch fails, the WHOLE dep
+    stays preserved — both v16 and v17 of a prior react alert must
+    survive intact."""
+    install_storage(monkeypatch)
+    registry.clear_for_tests()
+    # Seed a profile with react@16 + react@17.
+    profile = {
+        "schema_version": tech_profile.SCHEMA_VERSION,
+        "user_id": "alice",
+        "updated_at": 0,
+        "repos_seen": ["owner/test"],
+        "deps": {
+            "npm:react": {
+                "ecosystem": "npm", "name": "react",
+                "versions": ["16.0.0", "17.0.0"],
+                "sources": [
+                    {"version": "16.0.0", "repo": "owner/app1",
+                     "last_seen": 0, "first_seen": 0},
+                    {"version": "17.0.0", "repo": "owner/app2",
+                     "last_seen": 0, "first_seen": 0},
+                ],
+            },
+        },
+        "services": {},
+        "languages": {},
+    }
+    with tech_profile._profile_lock:
+        tech_profile._write_profile("alice", profile)
+    _opt_in("alice")
+
+    # First scan succeeds; both versions land in one row.
+    monkeypatch.setattr(
+        registry.httpx, "Client",
+        lambda **kw: _FakeClient(npm_responses={"react": {
+            "dist-tags": {"latest": "19.0.0"},
+            "versions": {"19.0.0": {}},
+        }}))
+    registry.scan_user("alice")
+    rows = alerts.read("alice").get("alerts") or []
+    assert len(rows) == 1
+    versions_before = sorted(
+        i.get("version") for i in rows[0]["affected_instances"])
+    assert versions_before == ["16.0.0", "17.0.0"]
+
+    # Second scan: registry errors → no successful fp → no resolve, no
+    # mutation. Prior row's both versions must be intact.
+    class _ErrClient(_FakeClient):
+        def get(self, url, *a, **kw):
+            raise RuntimeError("registry rate-limited")
+    monkeypatch.setattr(
+        registry.httpx, "Client", lambda **kw: _ErrClient())
+    registry.scan_user("alice")
+    rows_after = alerts.read("alice").get("alerts") or []
+    assert len(rows_after) == 1
+    versions_after = sorted(
+        i.get("version") for i in rows_after[0]["affected_instances"])
+    assert versions_after == ["16.0.0", "17.0.0"], \
+        "partial-fetch must not narrow affected_instances"
+    assert rows_after[0]["status"] == "active"
+
+
 def test_consent_drift_aborts_commit(monkeypatch):
     """r1 MAJOR — if the user's dependency set changes between fetch
     and commit, scan_user must abort with consent_drift instead of

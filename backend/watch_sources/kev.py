@@ -166,64 +166,60 @@ def scan_user(user_id: str) -> dict:
                 or not sub.get("opted_in")):
             return {"status": "opted_out"}
         profile = tech_profile.read_profile(user_id)
-        aliases = _service_aliases(profile)
-        if not aliases:
-            return {"status": "completed", "alerts_added": 0,
-                    "matches": 0, "feed_entries": 0}
-        # Bundle 3 r1 MAJOR — capture identity fingerprint at fetch time
-        # so the commit-time recheck can detect dependency-set drift.
-        # KEV is service-driven but profile_queries covers the dep
-        # surface; if THAT changes we still consider it drift because
-        # the same user has reconsented on a different shape.
-        expected_identity_fp = watch_subscriptions.identity_fingerprint(
-            watch_subscriptions.profile_queries(profile))
+        initial_aliases = _service_aliases(profile)
+        # Bundle 3 r2 MAJOR — DO NOT early-return on empty aliases.
+        # A user who removed all services should have prior KEV rows
+        # RESOLVED, which only happens if we proceed to the commit
+        # block. Skip the network fetch when initial_aliases is empty
+        # (no chance of a match anyway) but still enter the commit
+        # block.
 
         fetched_at = alerts.now_ms()
-        try:
-            with httpx.Client(timeout=TIMEOUT_SECONDS,
-                              follow_redirects=False) as client:
-                entries, error = fetch_feed(client)
-        except Exception as exc:
-            entries, error = [], str(exc)[:240]
+        entries: list[dict] = []
+        error: str | None = None
+        if initial_aliases:
+            try:
+                with httpx.Client(timeout=TIMEOUT_SECONDS,
+                                  follow_redirects=False) as client:
+                    entries, error = fetch_feed(client)
+            except Exception as exc:
+                entries, error = [], str(exc)[:240]
         scan_status.set_source(SOURCE_ID, available=error is None,
                                error=error or "")
         if error:
             return {"status": "failed", "error": error,
                     "feed_entries": 0, "matches": 0}
 
-        matches: list[tuple[str, dict]] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            cve = str(entry.get("cveID") or "").strip()
-            if not cve:
-                continue
-            matched = _entry_matches(entry, aliases)
-            for service_name in matched:
-                matches.append((service_name, entry))
-                if len(matches) >= MAX_MATCHES_PER_USER:
-                    break
-            if len(matches) >= MAX_MATCHES_PER_USER:
-                break
-
-        new_rows = [_normalize_alert(entry, service, fetched_at)
-                    for service, entry in matches]
-
         with tech_profile._profile_lock:
-            # Bundle 3 r1 MAJOR — recheck consent + identity drift under
-            # the lock. If the user opted out or the dep set changed
-            # during fetch, abort.
+            # Bundle 3 r1 MAJOR — recheck consent under the lock.
             sub_now = watch_subscriptions.read(user_id)
             if (watch_subscriptions.is_denied(user_id)
                     or not sub_now.get("opted_in")):
                 return {"status": "opted_out"}
+            # Bundle 3 r2 MAJOR — rebuild the alias set from the CURRENT
+            # profile under the lock and match the feed against it. The
+            # previous design fingerprinted dep_queries, missing
+            # service-only changes; matching against the current alias
+            # set inside the lock makes that drift impossible.
             profile_now = tech_profile.read_profile(user_id)
-            current_identity_fp = watch_subscriptions.identity_fingerprint(
-                watch_subscriptions.profile_queries(profile_now))
-            if current_identity_fp != expected_identity_fp:
-                return {"status": "consent_drift",
-                        "expected": expected_identity_fp,
-                        "current": current_identity_fp}
+            aliases_now = _service_aliases(profile_now)
+            matches: list[tuple[str, dict]] = []
+            if aliases_now:
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    cve = str(entry.get("cveID") or "").strip()
+                    if not cve:
+                        continue
+                    matched = _entry_matches(entry, aliases_now)
+                    for service_name in matched:
+                        matches.append((service_name, entry))
+                        if len(matches) >= MAX_MATCHES_PER_USER:
+                            break
+                    if len(matches) >= MAX_MATCHES_PER_USER:
+                        break
+            new_rows = [_normalize_alert(entry, service, fetched_at)
+                        for service, entry in matches]
 
             envelope, prev_root = alerts._read_with_meta(user_id)
             if envelope.get("_read_error"):

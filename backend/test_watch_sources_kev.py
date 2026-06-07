@@ -297,32 +297,103 @@ def test_scan_user_single_flight_per_user(monkeypatch):
         kev.clear_for_tests()
 
 
-def test_consent_drift_aborts_commit(monkeypatch):
-    """Bundle 3 r1 MAJOR — KEV must recheck identity fingerprint under
-    _profile_lock so a profile change during fetch aborts the commit."""
+def test_empty_aliases_resolves_prior_kev_rows(monkeypatch):
+    """Bundle 3 r2 MAJOR — if the user removes all services, prior KEV
+    rows must RESOLVE. The previous early-return-on-empty-aliases
+    silently kept stale active rows forever."""
     install_storage(monkeypatch)
     kev.clear_for_tests()
     _seed_profile_with_services("alice", ["openssl"])
     _opt_in("alice")
-
-    real_fingerprint = watch_subscriptions.identity_fingerprint
-    calls = {"n": 0}
-    def _drift_fp(queries):
-        calls["n"] += 1
-        return "INITIAL" if calls["n"] == 1 else "DRIFTED"
-    monkeypatch.setattr(
-        watch_subscriptions, "identity_fingerprint", _drift_fp)
-
     payload = _kev_payload([{
-        "cveID": "CVE-2026-9999",
+        "cveID": "CVE-2026-1111",
         "vendorProject": "OpenSSL", "product": "OpenSSL",
-        "vulnerabilityName": "test", "dateAdded": "2026-05-01",
+        "vulnerabilityName": "x", "dateAdded": "2026-05-01",
     }])
+    monkeypatch.setattr(
+        kev.httpx, "Client", lambda **kw: _FakeClient(payload))
+    kev.scan_user("alice")
+    assert (alerts.read("alice").get("alerts") or [])[0]["status"] == "active"
+
+    # User now removes all services; re-opt-in to refresh the consent
+    # fingerprint.
+    _seed_profile_with_services("alice", [])
+    _opt_in("alice")
+    # No feed call expected when initial_aliases is empty; pass a
+    # raise-on-call client to confirm.
+    class _NoCallClient:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def get(self, *a, **kw):
+            raise AssertionError("feed must not be fetched when no aliases")
+    monkeypatch.setattr(
+        kev.httpx, "Client", lambda **kw: _NoCallClient())
+    result = kev.scan_user("alice")
+    assert result["status"] == "completed"
+    rows = alerts.read("alice").get("alerts") or []
+    assert len(rows) == 1
+    assert rows[0]["status"] == "resolved", \
+        "removing all services must resolve prior KEV rows"
+
+
+def test_service_change_during_fetch_uses_current_aliases(monkeypatch):
+    """Bundle 3 r2 MAJOR — KEV must match the feed against the CURRENT
+    profile's aliases under the commit lock. Service-only changes don't
+    bump the dep fingerprint, so the previous fix only caught dep drift.
+    Here: scan starts with services [openssl, vercel], profile changes
+    to [vercel] before commit, KEV match must reflect [vercel] only.
+
+    Simulated via the read_profile call order: the initial read sees
+    [openssl, vercel], then the commit-lock read_profile sees [vercel].
+    """
+    install_storage(monkeypatch)
+    kev.clear_for_tests()
+    _seed_profile_with_services("alice", ["openssl", "vercel"])
+    _opt_in("alice")
+
+    # Patch read_profile so the SECOND call (under lock) sees [vercel]
+    # only. profile_queries is unaffected (deps unchanged), so the dep
+    # fingerprint is identical and the old r1-style check would pass.
+    real_read_profile = tech_profile.read_profile
+    call_count = {"n": 0}
+    def _switch_profile(user_id):
+        call_count["n"] += 1
+        if call_count["n"] >= 2:
+            # Under-lock read: drop openssl.
+            p = real_read_profile(user_id)
+            if p and "openssl" in (p.get("services") or {}):
+                p = dict(p)
+                p["services"] = {
+                    k: v for k, v in p["services"].items()
+                    if k != "openssl"
+                }
+            return p
+        return real_read_profile(user_id)
+    monkeypatch.setattr(tech_profile, "read_profile", _switch_profile)
+
+    payload = _kev_payload([
+        {"cveID": "CVE-OPENSSL", "vendorProject": "OpenSSL",
+         "product": "OpenSSL", "vulnerabilityName": "x",
+         "dateAdded": "2026-05-01"},
+        {"cveID": "CVE-VERCEL", "vendorProject": "Vercel",
+         "product": "Vercel", "vulnerabilityName": "x",
+         "dateAdded": "2026-05-01"},
+    ])
     monkeypatch.setattr(
         kev.httpx, "Client", lambda **kw: _FakeClient(payload))
 
     result = kev.scan_user("alice")
-    assert result["status"] == "consent_drift"
-    assert (alerts.read("alice").get("alerts") or []) == []
-    monkeypatch.setattr(
-        watch_subscriptions, "identity_fingerprint", real_fingerprint)
+    assert result["status"] == "completed"
+    rows = alerts.read("alice").get("alerts") or []
+    matched_services = sorted(r["dep_name"] for r in rows)
+    assert matched_services == ["vercel"], \
+        "KEV must match against current (under-lock) aliases, not stale"
+
+
+# Bundle 3 r1 had a `test_consent_drift_aborts_commit` here that
+# fingerprinted dep_queries. Codex r2 MAJOR pointed out the dep
+# fingerprint misses service-only changes (KEV is service-driven), and
+# the fix replaced fingerprint comparison with under-lock alias rebuild
+# (see `test_service_change_during_fetch_uses_current_aliases` above).
+# The dep-fingerprint drift assertion no longer applies — KEV uses
+# current aliases regardless of dep-fp state.
