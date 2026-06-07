@@ -29,8 +29,10 @@ export default function MemoryLockGuard() {
       if (!detail?.unlockMessage) return;
       // Replace any prior state so a fresh 412 always supersedes; the
       // unlock_message is wallet-bound so the most recent one is the
-      // truth.
+      // truth. Codex r1 MINOR — also clear any stale wrong-key state
+      // so the previous 409 doesn't reappear after a successful unlock.
       setLockedState(detail);
+      setWrongKey(null);
       setError('');
     };
     const onWrongKey = (event: Event) => {
@@ -72,9 +74,15 @@ export default function MemoryLockGuard() {
         body: JSON.stringify({ signature }),
       });
       // Unlocked. Invalidate every query so consumers re-fetch with
-      // the cached key in place.
+      // the cached key in place AND dispatch a public event so non-
+      // react-query callers (sessionStore lifecycle, the chat send
+      // path, raw apiFetch sites) can replay whatever they failed.
+      // Codex r1 MINOR — without this, only TanStack consumers get
+      // the post-unlock re-run.
       await queryClient.invalidateQueries();
+      window.dispatchEvent(new CustomEvent('buddies-memory-unlocked'));
       setLockedState(null);
+      setWrongKey(null);
     } catch (cause) {
       const err = cause as { message?: string; code?: string };
       if (err.code === 'KEY_VERIFIER_MISMATCH') {
@@ -102,8 +110,9 @@ export default function MemoryLockGuard() {
             <h2 className="text-paper font-mono text-lg mb-2">MEMORY LOCKED</h2>
             <p className="text-paper/70 text-sm mb-4">
               Your wallet needs to sign one message to unlock your encrypted memory for this
-              session. The signature stays in the browser; the backend only sees the
-              wallet-derived key in RAM.
+              session. The backend verifies the signature server-side and keeps only the
+              derived key in RAM — never on disk. The signature itself is discarded after the
+              key is computed.
             </p>
             <pre className="bg-black/40 text-paper/60 text-xs font-mono p-3 rounded mb-4 whitespace-pre-wrap break-all">
               {lockedState.unlockMessage}
