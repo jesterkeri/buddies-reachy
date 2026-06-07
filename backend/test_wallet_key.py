@@ -17,6 +17,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import pytest
 
+# These tests exercise the REAL wallet_key cache (raises when uncached).
+# The conftest autouse patch must NOT run for them.
+pytestmark = pytest.mark.no_unlock_patch
+
 import wallet_key
 from encryption_errors import MemoryLocked
 from eth_account import Account

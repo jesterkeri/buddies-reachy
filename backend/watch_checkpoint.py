@@ -25,6 +25,7 @@ from pathlib import Path
 
 import crypto_helpers
 import memory
+import wallet_key
 
 SCHEMA_VERSION = 1
 MAX_ENTRIES = 5_000
@@ -53,16 +54,28 @@ def read(user_id: str) -> dict[str, int]:
     path = _checkpoint_path(user_id)
     if not path.exists():
         return _empty()
+    ciphertext = path.read_bytes()
+    # #58 commit B — MemoryLocked + WrongKey propagate; the scheduler
+    # catches them at its own boundary and treats the user as "locked"
+    # in the audit log, NOT as a fresh cursor. Pre-decrypt sanity
+    # (ValueError "ciphertext too short") and post-decrypt parse
+    # failures still degrade to empty: those are corruption-after-
+    # successful-decrypt cases (or truncated cipher with no key
+    # ambiguity), not a "locked" signal.
     try:
-        ciphertext = path.read_bytes()
-        data = json.loads(crypto_helpers.decrypt(ciphertext, aad=_aad(user_id)))
+        plaintext = crypto_helpers.decrypt(
+            ciphertext, key=wallet_key.get(user_id), aad=_aad(user_id))
+    except ValueError:
+        return _empty()
+    try:
+        data = json.loads(plaintext)
         if (not isinstance(data, dict) or
                 int(data.get("schema_version") or 0) != SCHEMA_VERSION or
                 not isinstance(data.get("entries"), dict)):
             return _empty()
         return {str(fp): int(ts) for fp, ts in data["entries"].items()
                 if isinstance(ts, int)}
-    except Exception:
+    except (json.JSONDecodeError, ValueError):
         return _empty()
 
 
@@ -89,7 +102,8 @@ def write_locked(user_id: str, mapping: dict[str, int]) -> str | None:
         "entries": entries,
     }, sort_keys=True, separators=(",", ":")).encode()
     path.parent.mkdir(parents=True, exist_ok=True)
-    ciphertext = crypto_helpers.encrypt(blob, aad=_aad(user_id))
+    ciphertext = crypto_helpers.encrypt(
+        blob, key=wallet_key.get(user_id), aad=_aad(user_id))
     # Atomic write: temp file + rename so a crash mid-write leaves either
     # the previous valid blob or the new valid blob in place — never a
     # half-encrypted truncated file. Path.replace is atomic on POSIX and

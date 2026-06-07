@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 
 from crypto_helpers import encrypt as _encrypt, decrypt as _decrypt, encrypt_b64
+import wallet_key
 import storage_client
 from memory import _validate_id
 
@@ -97,6 +98,7 @@ def _append_index(user_id: str, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     line = encrypt_b64(
         json.dumps(record, separators=(",", ":")).encode(),
+        key=wallet_key.get(user_id),
         aad=_aad_index(user_id),
     )
     with open(path, "a", encoding="utf-8") as f:
@@ -170,16 +172,20 @@ def _matching_items(user_id: str) -> list[dict]:
 
 
 def _decrypt_profile(user_id: str, root_hash: str) -> dict | None:
+    """#58 commit B: MemoryLocked and WrongKey from the crypto layer
+    propagate up; the API maps them to 412/409 respectively. Schema/
+    JSON failures still return None (not-decryptable-but-key-was-fine
+    cases — e.g. legacy schema version)."""
+    ciphertext = storage_client.get(root_hash)
+    if ciphertext is None:
+        return None
+    plaintext = _decrypt(ciphertext, key=wallet_key.get(user_id),
+                          aad=_aad_profile(user_id))
     try:
-        ciphertext = storage_client.get(root_hash)
-        if ciphertext is None:
-            return None
-        plaintext = _decrypt(ciphertext, aad=_aad_profile(user_id))
         data = json.loads(plaintext.decode("utf-8"))
-        return _normalize_profile_schema(data, user_id)
     except Exception:
         return None
-    return None
+    return _normalize_profile_schema(data, user_id)
 
 
 def read_profile(user_id: str) -> dict | None:
@@ -202,7 +208,8 @@ def _write_profile(user_id: str, profile: dict) -> str:
     profile["updated_at"] = _now_ms()
     profile["schema_version"] = SCHEMA_VERSION
     plaintext = json.dumps(profile, separators=(",", ":")).encode("utf-8")
-    ciphertext = _encrypt(plaintext, aad=_aad_profile(user_id))
+    ciphertext = _encrypt(plaintext, key=wallet_key.get(user_id),
+                           aad=_aad_profile(user_id))
     return storage_client.put(
         ciphertext,
         logical_key=_logical_key(user_id),
@@ -662,9 +669,22 @@ def tech_profile_block(user_id: str, *, top_n: int = 25) -> str:
     technically attacker-controllable (a malicious transitive dep could be
     named `END_UNTRUSTED_*` or worse), so the same UNTRUSTED-DATA fence + the
     summarizer's neutralize_fence_markers treatment apply. Returns '' when
-    the profile is empty or unreachable."""
+    the profile is empty or unreachable.
+
+    #58 commit B — this is a PRESENTATION-LAYER helper: a MemoryLocked
+    from `read_profile` is caught here and produces an empty block (the
+    agent prompt simply omits the tech context until the user unlocks).
+    Direct callers of `read_profile` itself MUST handle MemoryLocked
+    (the API translates to 412).
+    """
+    from encryption_errors import MemoryLocked
     try:
         profile = read_profile(user_id)
+    except MemoryLocked:
+        # Locked → omit the tech block from the prompt. Agent still
+        # responds; the user will see the unlock prompt on the next
+        # encrypted call that doesn't have a presentation-layer escape.
+        return ""
     except Exception:
         return ""
     summary = affinity_summary(profile, top_n=top_n)

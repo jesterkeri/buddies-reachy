@@ -24,6 +24,7 @@ from typing import Any
 
 from crypto_helpers import encrypt as _encrypt, decrypt as _decrypt
 import storage_client
+import wallet_key
 from memory import _validate_id
 from summarizer import neutralize_fence_markers
 
@@ -232,19 +233,24 @@ def normalize_task_list(raw_list: Any) -> list[dict]:
 
 
 def _decrypt_tasks(entity_id: str, root_hash: str) -> list[dict] | None:
+    """Raises MemoryLocked if the user's key isn't cached; that's the
+    intended fail-fast for #58 so the API returns 412 instead of a
+    silent empty list. WrongKey from a wrong-wallet read also bubbles
+    up to the API as 409."""
+    ciphertext = storage_client.get(root_hash)
+    if ciphertext is None:
+        return None
+    key = wallet_key.get(entity_id)
+    plaintext = _decrypt(ciphertext, key=key, aad=_aad(entity_id))
     try:
-        ciphertext = storage_client.get(root_hash)
-        if ciphertext is None:
-            return None
-        plaintext = _decrypt(ciphertext, aad=_aad(entity_id))
         data = json.loads(plaintext.decode("utf-8"))
-        if (not isinstance(data, dict) or data.get("entity_id") != entity_id
-                or int(data.get("schema_version") or 0) != SCHEMA_VERSION
-                or not isinstance(data.get("tasks"), list)):
-            return None
-        return normalize_task_list(data["tasks"])
     except Exception:
         return None
+    if (not isinstance(data, dict) or data.get("entity_id") != entity_id
+            or int(data.get("schema_version") or 0) != SCHEMA_VERSION
+            or not isinstance(data.get("tasks"), list)):
+        return None
+    return normalize_task_list(data["tasks"])
 
 
 def read_tasks(entity_id: str) -> list[dict]:
@@ -284,7 +290,8 @@ def write_tasks(entity_id: str, raw_list: Any) -> dict:
             prev = _matching_items(entity_id)
         except storage_client.StorageError:
             prev = []
-        ciphertext = _encrypt(plaintext, aad=_aad(entity_id))
+        ciphertext = _encrypt(plaintext, key=wallet_key.get(entity_id),
+                               aad=_aad(entity_id))
         root_hash = storage_client.put(
             ciphertext,
             logical_key=_logical_key(entity_id),

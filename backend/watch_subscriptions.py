@@ -12,6 +12,7 @@ from collections import OrderedDict
 import crypto_helpers
 import dep_identity
 import memory
+import wallet_key
 import storage_client
 import tech_profile
 
@@ -81,14 +82,19 @@ def _read_unlatched(user_id: str) -> dict:
     matches.sort(key=lambda item: int(item.get("ts") or 0), reverse=True)
     if not matches:
         return _empty(user_id)
+    # #58 commit B: MemoryLocked / WrongKey propagate. Other failures
+    # (corrupt JSON, schema mismatch) still degrade to "empty" because
+    # those are legitimate not-decryptable-but-key-fine cases.
+    ciphertext = storage_client.get(matches[0]["root_hash"])
+    plaintext = crypto_helpers.decrypt(
+        ciphertext, key=wallet_key.get(user_id), aad=_aad(user_id))
     try:
-        ciphertext = storage_client.get(matches[0]["root_hash"])
-        data = json.loads(crypto_helpers.decrypt(ciphertext, aad=_aad(user_id)))
+        data = json.loads(plaintext)
         if (not isinstance(data, dict) or data.get("user_id") != user_id or
                 int(data.get("schema_version") or 0) != SCHEMA_VERSION):
             return _empty(user_id)
         return data
-    except Exception:
+    except (json.JSONDecodeError, ValueError):
         return _empty(user_id)
 
 
@@ -113,7 +119,8 @@ def _write_locked(user_id: str, sub: dict) -> dict:
     previous.sort(key=lambda item: int(item.get("ts") or 0), reverse=True)
     plaintext = json.dumps(sub, separators=(",", ":"), sort_keys=True).encode()
     root_hash = storage_client.put(
-        crypto_helpers.encrypt(plaintext, aad=_aad(user_id)),
+        crypto_helpers.encrypt(plaintext, key=wallet_key.get(user_id),
+                                 aad=_aad(user_id)),
         logical_key=_logical_key(user_id),
         content_type="application/octet-stream",
     )

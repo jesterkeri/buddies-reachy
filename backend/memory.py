@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from crypto_helpers import encrypt as _encrypt, decrypt as _decrypt, encrypt_b64, decrypt_b64
+import wallet_key
 import storage_client
 
 
@@ -97,14 +98,23 @@ def _logical_tombstone_key(user_id: str, session_id: str) -> str:
 
 # ── Encrypted append-only NDJSON helpers ─────────────────────────────────
 
-def _append_line(path: Path, record: dict, aad: bytes) -> None:
+def _user_key(user_id: str) -> bytes:
+    """#58 commit B — helper so every encrypted memory call site looks
+    up the wallet-derived key the same way. Raises MemoryLocked if
+    the user hasn't unlocked."""
+    return wallet_key.get(user_id)
+
+
+def _append_line(path: Path, record: dict, aad: bytes, *, key: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = encrypt_b64(json.dumps(record, separators=(",", ":")).encode(), aad=aad)
+    line = encrypt_b64(
+        json.dumps(record, separators=(",", ":")).encode(),
+        key=key, aad=aad)
     with open(path, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 
-def _read_all(path: Path, aad: bytes) -> list[dict]:
+def _read_all(path: Path, aad: bytes, *, key: bytes) -> list[dict]:
     if not path.exists():
         return []
     out: list[dict] = []
@@ -114,18 +124,21 @@ def _read_all(path: Path, aad: bytes) -> list[dict]:
             if not line:
                 continue
             try:
-                out.append(json.loads(decrypt_b64(line, aad=aad)))
+                out.append(json.loads(decrypt_b64(line, key=key, aad=aad)))
             except Exception:
                 continue  # skip corrupted/foreign lines
     return out
 
 
-def _rewrite_atomic(path: Path, records: list[dict], aad: bytes) -> None:
+def _rewrite_atomic(path: Path, records: list[dict], aad: bytes, *,
+                    key: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         for r in records:
-            line = encrypt_b64(json.dumps(r, separators=(",", ":")).encode(), aad=aad)
+            line = encrypt_b64(
+                json.dumps(r, separators=(",", ":")).encode(),
+                key=key, aad=aad)
             f.write(line + "\n")
     os.replace(tmp, path)
 
@@ -152,7 +165,8 @@ class SessionEntry:
 def _load_tombstone_session_ids(user_id: str) -> set[str]:
     """Local + remote tombstones merged. The remote set requires a sidecar
     round-trip but tolerates failure (best-effort). Local is authoritative."""
-    local = _read_all(_tombstones_path(user_id), _aad_tomb(user_id))
+    local = _read_all(_tombstones_path(user_id), _aad_tomb(user_id),
+                       key=_user_key(user_id))
     sids = {t["session_id"] for t in local if "session_id" in t}
     try:
         remote_items = storage_client.list_prefix(f"forgotten/{user_id}/")
@@ -169,7 +183,8 @@ def _load_tombstone_session_ids(user_id: str) -> set[str]:
 
 def _fold_journal(user_id: str) -> dict[str, dict]:
     """Per session_id, return the latest event. Tombstones filter callers."""
-    events = _read_all(_index_path(user_id), _aad_index(user_id))
+    events = _read_all(_index_path(user_id), _aad_index(user_id),
+                       key=_user_key(user_id))
     latest_by_sid: dict[str, dict] = {}
     for ev in events:
         sid = ev.get("session_id")
@@ -215,8 +230,10 @@ def write_session(session_id: str, user_id: str, plaintext_md: str, *,
         started_at = _now_ms()
     if ended_at is None:
         ended_at = _now_ms()
+    user_key = _user_key(user_id)
     ct = _encrypt(
         plaintext_md.encode("utf-8"),
+        key=user_key,
         aad=_aad_session(user_id, session_id),
     )
     root_hash = storage_client.put(
@@ -232,7 +249,7 @@ def write_session(session_id: str, user_id: str, plaintext_md: str, *,
         "started_at": started_at,
         "ended_at": ended_at,
         "schema_version": SCHEMA_VERSION,
-    }, _aad_index(user_id))
+    }, _aad_index(user_id), key=user_key)
     return root_hash
 
 
@@ -261,7 +278,8 @@ def read_window(user_id: str, *, days: int = 7,
                 failed.append(e.session_id)
                 continue
             pt = _decrypt(
-                ct, aad=_aad_session(user_id, e.session_id),
+                ct, key=_user_key(user_id),
+                aad=_aad_session(user_id, e.session_id),
             ).decode("utf-8")
             e.md = pt
             e.front_matter = _parse_front_matter(pt)
@@ -282,7 +300,9 @@ def delete_session(session_id: str, user_id: str) -> dict:
     _validate_id(session_id, kind="session_id")
 
     # Find the most recent SESSION_WRITTEN for this session_id
-    journal = _read_all(_index_path(user_id), _aad_index(user_id))
+    user_key = _user_key(user_id)
+    journal = _read_all(_index_path(user_id), _aad_index(user_id),
+                        key=user_key)
     root_hash = None
     for ev in reversed(journal):
         if (ev.get("kind") == "SESSION_WRITTEN" and
@@ -297,16 +317,16 @@ def delete_session(session_id: str, user_id: str) -> dict:
     _append_line(_index_path(user_id), {
         "ts": ts, "kind": "SESSION_FORGOTTEN",
         "session_id": session_id, "user_id": user_id, "root_hash": root_hash,
-    }, _aad_index(user_id))
+    }, _aad_index(user_id), key=user_key)
     _append_line(_tombstones_path(user_id), {
         "session_id": session_id, "user_id": user_id,
         "root_hash": root_hash, "forgotten_at": ts,
-    }, _aad_tomb(user_id))
+    }, _aad_tomb(user_id), key=user_key)
     if root_hash:
         _append_line(_pending_tombstones_path(user_id), {
             "session_id": session_id, "user_id": user_id,
             "root_hash": root_hash, "queued_at": ts, "attempts": 0,
-        }, _aad_pendtomb(user_id))
+        }, _aad_pendtomb(user_id), key=user_key)
 
     return {
         "status": "removed_from_active_memory",
@@ -319,7 +339,9 @@ def drain_pending_tombstones(user_id: str, *, max_per_call: int = 50) -> dict:
     """Try to fulfil each queued tombstone. Successful entries are removed;
     failed entries stay queued with incremented `attempts` + last_error."""
     _validate_id(user_id, kind="user_id")
-    queue = _read_all(_pending_tombstones_path(user_id), _aad_pendtomb(user_id))
+    user_key = _user_key(user_id)
+    queue = _read_all(_pending_tombstones_path(user_id), _aad_pendtomb(user_id),
+                      key=user_key)
     if not queue:
         return {"drained": 0, "remaining": 0}
 
@@ -338,6 +360,7 @@ def drain_pending_tombstones(user_id: str, *, max_per_call: int = 50) -> dict:
                 json.dumps({
                     "session_id": sid, "user_id": user_id, "forgotten_at": _now_ms(),
                 }).encode(),
+                key=user_key,
                 aad=_aad_remote_tomb(user_id, sid),
             )
             storage_client.put(
@@ -352,7 +375,8 @@ def drain_pending_tombstones(user_id: str, *, max_per_call: int = 50) -> dict:
             survivors.append(entry)
     # Anything past max_per_call is still pending for this call.
     survivors.extend(queue[max_per_call:])
-    _rewrite_atomic(_pending_tombstones_path(user_id), survivors, _aad_pendtomb(user_id))
+    _rewrite_atomic(_pending_tombstones_path(user_id), survivors,
+                    _aad_pendtomb(user_id), key=user_key)
     return {"drained": drained, "remaining": len(survivors)}
 
 
@@ -391,7 +415,8 @@ def rebuild_index(user_id: str) -> dict:
         })
     rebuilt.append({"ts": ts, "kind": "INDEX_REBUILT", "watermark_ts": ts,
                     "from_listing": len(items), "skipped_tombstoned": skipped})
-    _rewrite_atomic(_index_path(user_id), rebuilt, _aad_index(user_id))
+    _rewrite_atomic(_index_path(user_id), rebuilt, _aad_index(user_id),
+                    key=_user_key(user_id))
     return {"sessions": len(rebuilt) - 1, "skipped_tombstoned": skipped}
 
 

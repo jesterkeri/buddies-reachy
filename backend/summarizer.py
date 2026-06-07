@@ -219,11 +219,11 @@ async def finalize_session(session_id: str, user_id: str, *,
     if not session_id or not user_id:
         return {"status": "skipped_no_ids"}
 
-    events = pending_log.read(session_id)
+    events = pending_log.read(session_id, user_id)
     if not _has_content(events):
         # Nothing worth remembering (user opened + closed). Drop the log so it
         # doesn't linger as a phantom orphan, and don't pollute the 7-day window.
-        pending_log.delete(session_id)
+        pending_log.delete(session_id, user_id)
         return {"status": "skipped_empty", "session_id": session_id}
 
     transcript = _build_transcript(events)
@@ -270,7 +270,7 @@ async def finalize_session(session_id: str, user_id: str, *,
     root_hash = memory.write_session(
         session_id, user_id, md, started_at=started_at, ended_at=ended_at,
     )
-    pending_log.delete(session_id)
+    pending_log.delete(session_id, user_id)
     return {"status": "stored", "session_id": session_id,
             "root_hash": root_hash, "mode": mode}
 
@@ -281,24 +281,35 @@ def recover_orphans() -> dict:
     await here cheaply per-orphan in a sync startup helper, so we return the list
     of (session_id, user_id) for the caller to finalize. Reading the lifecycle
     'start' event recovers the user_id."""
+    # #58 commit B — active_sessions() now returns (entity_id, sid)
+    # pairs. The entity_id is derived from the filesystem layout, NOT
+    # from decrypting the lifecycle event, so we know which user owns
+    # each orphan before any unlock happens. If the user hasn't
+    # unlocked yet, reading the body raises MemoryLocked; we record
+    # the orphan as locked and let the caller retry once that user
+    # signs `/api/encryption/derive`.
     orphans: list[dict] = []
-    for sid in pending_log.active_sessions():
-        uid = ""
-        started_at = None
-        ended_at = None
-        for ev in pending_log.read(sid):
-            if ev.get("kind") != "lifecycle":
-                continue
-            p = ev.get("payload") or {}
-            if p.get("event") == "start":
-                uid = p.get("user_id") or uid
-                started_at = p.get("started_at")
-            elif p.get("event") == "end":
-                # Present iff the session reached END but finalize failed/blipped
-                # — use the real end time on retry instead of defaulting to now.
-                ended_at = p.get("ended_at")
-        orphans.append({"session_id": sid, "user_id": uid,
-                        "started_at": started_at, "ended_at": ended_at})
+    for entity_id, sid in pending_log.active_sessions():
+        record = {"session_id": sid, "user_id": entity_id,
+                  "started_at": None, "ended_at": None, "locked": False}
+        try:
+            for ev in pending_log.read(sid, entity_id):
+                if ev.get("kind") != "lifecycle":
+                    continue
+                p = ev.get("payload") or {}
+                if p.get("event") == "start":
+                    record["started_at"] = p.get("started_at")
+                elif p.get("event") == "end":
+                    record["ended_at"] = p.get("ended_at")
+        except Exception as exc:
+            # MemoryLocked or any other read failure: surface as locked
+            # so the caller queues a retry rather than dropping the log.
+            from encryption_errors import MemoryLocked
+            if isinstance(exc, MemoryLocked):
+                record["locked"] = True
+            # Other exceptions (e.g. corrupted file) also leave the
+            # orphan recorded but timestamps stay None.
+        orphans.append(record)
     return {"orphans": orphans}
 
 

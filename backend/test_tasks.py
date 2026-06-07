@@ -16,9 +16,21 @@ os.environ.setdefault("BUDDIES_HOME", tempfile.mkdtemp(prefix="buddies-tasks-"))
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from _p23_test_helpers import install_storage
+from _p23_test_helpers import install_storage, unlock
 
+import pytest
 import tasks as task_store
+
+
+@pytest.fixture(autouse=True)
+def _unlock_common_entities():
+    """#58 commit B — encrypted modules now require a wallet-derived
+    key in the wallet_key cache. Auto-unlock the entity_ids these tests
+    use so existing assertions stay valid; tests that exercise the
+    MemoryLocked path call `lock(entity_id)` explicitly."""
+    for entity_id in ("alice", "bob"):
+        unlock(entity_id)
+    yield
 
 
 def _seed_task(tid: str, *, title: str = "Refactor Hawk", assignee: str = "Hawk",

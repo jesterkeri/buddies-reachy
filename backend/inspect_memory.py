@@ -59,14 +59,21 @@ def main() -> None:
     print(f"SIDECAR_URL  = {os.environ.get('BUDDIES_SIDECAR_URL', 'http://localhost:3007')}")
 
     # Active (unfinalized) sessions — pending write-ahead logs on disk.
+    # #58 commit B — active_sessions returns (entity_id, sid) tuples
+    # and read() requires the entity_id to decrypt. Unlocked entities
+    # only; locked ones print as "locked".
     active = pending_log.active_sessions()
     print(f"\nactive pending logs (unfinalized sessions): {active or '(none)'}")
-    for sid in active:
-        events = pending_log.read(sid)
+    for entity_id, sid in active:
+        try:
+            events = pending_log.read(sid, entity_id)
+        except Exception:
+            print(f"  - {entity_id}/{sid}: locked")
+            continue
         kinds: dict[str, int] = {}
         for ev in events:
             kinds[ev.get("kind", "?")] = kinds.get(ev.get("kind", "?"), 0) + 1
-        print(f"  - {sid}: {len(events)} events {kinds}")
+        print(f"  - {entity_id}/{sid}: {len(events)} events {kinds}")
 
     targets = sys.argv[1:] or _users()
     if not targets:

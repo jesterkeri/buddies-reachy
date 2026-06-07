@@ -1424,6 +1424,13 @@ config_app.add_middleware(
 config_app.middleware("http")(_auth_middleware)
 
 
+# #58 commit B — encrypted storage modules on config_app endpoints
+# (e.g. /tasks) need the same MemoryLocked/CryptoStorageError mapping
+# as the core_app side. Register the same handlers here.
+config_app.exception_handler(MemoryLocked)(_memory_locked_handler)
+config_app.exception_handler(CryptoStorageError)(_crypto_storage_error_handler)
+
+
 @config_app.get("/autonomous-messages")
 async def autonomous_messages():
     return channel.recent(100)
@@ -1675,7 +1682,7 @@ async def session_event(req: Request):
                 "chat_msgs": [],
             }
             # P1.3: route hot-path events to this session's pending log.
-            pending_log.set_current(session_id)
+            pending_log.set_current(session_id, user_id)
             pending_log.append_current("lifecycle", {"event": "start", "user_id": user_id, "started_at": started_at})
             print(f"[session] start sid={session_id[:12]}... uid={user_id[:8]}... started_at={started_at}")
 
@@ -1867,13 +1874,29 @@ async def _start_autonomous():
         print(f"[memory] orphan scan failed: {e}")
     for o in orphans:
         sid, uid = o.get("session_id", ""), o.get("user_id", "")
-        if uid:
+        if o.get("locked"):
+            # #58 commit B — owner hasn't unlocked yet. Don't drop the
+            # log; finalization runs when the user signs
+            # /api/encryption/derive (TODO: wire that callback). For
+            # now, leave it on disk and log so the operator notices.
+            print(f"[memory] orphan sid={sid[:12]}... entity={uid[:8]}... "
+                  f"is LOCKED — deferring until user unlocks")
+        elif uid:
             print(f"[memory] recovering orphan session sid={sid[:12]}...")
             asyncio.create_task(_finalize_in_background(
                 sid, uid, o.get("started_at"), o.get("ended_at")))
         else:
             print(f"[memory] orphan sid={sid[:12]}... has no user_id — dropping pending log")
-            pending_log.delete(sid)
+            # Best-effort delete; new layout means we need entity_id,
+            # but uid is empty here so just walk the FS.
+            try:
+                from pending_log import _dir
+                for entity_dir in _dir().iterdir():
+                    p = entity_dir / f"{sid}.ndjson"
+                    if p.exists():
+                        p.unlink()
+            except Exception:
+                pass
 
     # P1.5 retry worker: re-finalize anything that fails after END, every 5 min
     # (boot recovery alone leaves a failed finalize stuck until restart).

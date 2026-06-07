@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import crypto_helpers
+import wallet_key
 import dep_identity
 import memory
 import storage_client
@@ -63,9 +64,30 @@ def _read_with_meta(user_id: str) -> tuple[dict, str | None]:
     if not items:
         return _empty(user_id), None
     root_hash = items[0].get("root_hash")
+    # #58 commit B — MemoryLocked + WrongKey must NOT be caught here;
+    # they propagate to the API layer for 412/409 mapping. Only
+    # corruption-class failures (bad JSON, schema mismatch, storage
+    # blip) degrade to the empty envelope.
+    from encryption_errors import MemoryLocked, WrongKey
     try:
         ciphertext = storage_client.get(root_hash)
-        data = json.loads(crypto_helpers.decrypt(ciphertext, aad=_aad(user_id)))
+    except Exception as exc:
+        out = _empty(user_id)
+        out["_read_error"] = str(exc)[:240]
+        return out, root_hash
+    # decrypt: MemoryLocked + WrongKey propagate; others are corruption
+    # and degrade to _read_error.
+    try:
+        plaintext = crypto_helpers.decrypt(
+            ciphertext, key=wallet_key.get(user_id), aad=_aad(user_id))
+    except (MemoryLocked, WrongKey):
+        raise
+    except Exception as exc:
+        out = _empty(user_id)
+        out["_read_error"] = f"newest alert blob could not be read: {exc}"[:240]
+        return out, root_hash
+    try:
+        data = json.loads(plaintext)
         if (not isinstance(data, dict) or data.get("user_id") != user_id or
                 int(data.get("schema_version") or 0) != SCHEMA_VERSION or
                 not isinstance(data.get("alerts"), list)):
@@ -137,7 +159,8 @@ def commit_locked(user_id: str, envelope: dict, commit_id: str, *,
         raise ValueError("alerts blob exceeds byte cap")
     try:
         root_hash = storage_client.put(
-            crypto_helpers.encrypt(plaintext, aad=_aad(user_id)),
+            crypto_helpers.encrypt(plaintext, key=wallet_key.get(user_id),
+                                     aad=_aad(user_id)),
             logical_key=_logical_key(user_id),
             content_type="application/octet-stream",
         )
@@ -261,10 +284,12 @@ def append_audit(user_id: str, events: list[dict]) -> None:
     path = _audit_path(user_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     aad = f"alertaudit:{user_id}".encode()
+    key = wallet_key.get(user_id)
     with path.open("a", encoding="utf-8") as handle:
         for event in events:
             handle.write(crypto_helpers.encrypt_b64(
-                json.dumps(event, separators=(",", ":")).encode(), aad=aad) + "\n")
+                json.dumps(event, separators=(",", ":")).encode(),
+                key=key, aad=aad) + "\n")
 
 
 def alerts_block(user_id: str, *, max_alerts: int = 8) -> str:

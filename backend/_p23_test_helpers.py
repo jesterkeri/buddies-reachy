@@ -40,6 +40,30 @@ def install_storage(monkeypatch):
     return fake
 
 
+def unlock(entity_id: str, *, key: bytes | None = None) -> bytes:
+    """#58 commit B test helper. Pre-populate the wallet_key cache so
+    encrypted modules see an unlocked user. The key is deterministic so
+    a re-encrypt + re-decrypt round-trip works the same way production
+    does once the wallet signs the unlock message.
+
+    Tests that don't call this will get MemoryLocked from any encrypted
+    storage call — which is the intended fail-fast for the "did you
+    forget to unlock?" mistake.
+    """
+    import wallet_key
+    cache_key_bytes = key or hashlib.sha256(
+        f"test-key:{entity_id}".encode()).digest()
+    wallet_key.cache_key(entity_id, cache_key_bytes, now_ms=0)
+    return cache_key_bytes
+
+
+def lock(entity_id: str) -> None:
+    """Inverse of `unlock`. Useful for tests that explicitly exercise
+    the MemoryLocked path."""
+    import wallet_key
+    wallet_key.clear(entity_id)
+
+
 def profile_with_dep(name="next", version="15.0.0"):
     return {
         "deps": {
