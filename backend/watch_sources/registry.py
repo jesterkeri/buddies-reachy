@@ -313,9 +313,13 @@ def scan_user(user_id: str) -> dict:
         # "react@16 outdated" alert committed.
         expected_execution_fp = watch_subscriptions.execution_fingerprint(
             queries)
-        if not queries:
-            return {"status": "completed", "alerts_added": 0,
-                    "alerts_total": 0, "queries": 0}
+        # Bundle 3 r4 MAJOR — DO NOT early-return on empty queries. A
+        # user who removed every npm/pypi dep (or withdrew the private-
+        # opt-in for all remaining ones) needs prior REGISTRY-* rows to
+        # RESOLVE. Skipping the commit block left them active forever.
+        # Mirror the KEV r2 fix: when queries is empty, skip the network
+        # fetch (no chance of a match) but still enter the commit block
+        # below so the resolve loop runs.
         fetched_at = alerts.now_ms()
         npm_ok = pypi_ok = True
         new_rows: list[dict] = []
@@ -431,10 +435,22 @@ def scan_user(user_id: str) -> dict:
             # no longer flagged. Only touch REGISTRY-prefixed rows.
             # Bundle 3 r1 MAJOR — a row whose dep failed to look up this
             # scan MUST stay active; we have no evidence it's resolved.
+            # Bundle 3 r4 MAJOR — if the dep is no longer in the user's
+            # CURRENT profile at all (removed dep / withdrew private
+            # opt-in), that's stronger evidence than a query success:
+            # resolve regardless of successful_fps membership.
+            current_dep_fps = {
+                _fingerprint(eco, name) for (eco, name) in by_dep.keys()
+            }
             seen_fps = {row["fingerprint"] for row in new_rows}
             for fp, row in list(rows.items()):
                 synthetic = str(row.get("osv_primary_id") or "")
                 if not synthetic.startswith("REGISTRY-"):
+                    continue
+                if (fp not in current_dep_fps
+                        and row.get("status") == "active"):
+                    row["status"] = "resolved"
+                    row["resolved_at_ms"] = fetched_at
                     continue
                 if (fp in successful_fps and fp not in seen_fps
                         and row.get("status") == "active"):

@@ -524,6 +524,46 @@ def test_consent_drift_aborts_commit(monkeypatch):
         watch_subscriptions, "execution_fingerprint", real_fingerprint)
 
 
+def test_empty_filtered_queries_resolves_prior_registry_rows(monkeypatch):
+    """Bundle 3 r4 MAJOR — if the user removes all npm/pypi deps (or
+    withdraws private-opt-in for all remaining ones), prior REGISTRY-*
+    rows must RESOLVE. The previous early-return-on-empty-queries kept
+    them active forever."""
+    install_storage(monkeypatch)
+    registry.clear_for_tests()
+    # First scan with a dep present: produces a REGISTRY alert.
+    _seed_profile("alice", [("npm", "react", "16.0.0")])
+    _opt_in("alice")
+    monkeypatch.setattr(
+        registry.httpx, "Client",
+        lambda **kw: _FakeClient(npm_responses={"react": {
+            "dist-tags": {"latest": "18.0.0"},
+            "versions": {"18.0.0": {}},
+        }}))
+    registry.scan_user("alice")
+    assert (alerts.read("alice").get("alerts") or [])[0]["status"] == "active"
+
+    # User now removes all npm/pypi deps; re-opt-in to refresh the
+    # consent fingerprint to the empty set.
+    _seed_profile("alice", [])
+    _opt_in("alice")
+    # Asserting client to confirm no fetch happens for an empty query set.
+    class _NoCallClient:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def get(self, *a, **kw):
+            raise AssertionError("registry must not be fetched when queries empty")
+    monkeypatch.setattr(
+        registry.httpx, "Client", lambda **kw: _NoCallClient())
+
+    result = registry.scan_user("alice")
+    assert result["status"] == "completed"
+    rows = alerts.read("alice").get("alerts") or []
+    assert len(rows) == 1
+    assert rows[0]["status"] == "resolved", \
+        "removing all npm/pypi deps must resolve prior REGISTRY rows"
+
+
 def test_version_only_drift_during_fetch_aborts_commit(monkeypatch):
     """Bundle 3 r3 MAJOR — same-identity version drift. Profile starts
     react@16, fetch finds latest=18, profile changes to react@18 BEFORE

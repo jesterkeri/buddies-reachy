@@ -585,6 +585,21 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
         if watch_subscriptions.identity_fingerprint(queries) != expected_identity_fp:
             return {"status": "consent_drift", "new_critical": 0, "audit_events": []}
 
+        # Bundle 3 r4 MAJOR — identity-fingerprint drift check is
+        # version-blind. If react@16 changed to react@18 during the
+        # scan, the scan can still commit a stale react@16 advisory
+        # (and a later react@18 success won't resolve the old react@16
+        # instance). Build (identity, version) triples from the CURRENT
+        # profile under the lock and use them to:
+        #   1. filter phase-A candidate affected_instances so we never
+        #      commit a candidate for a version the user no longer has
+        #   2. drop existing OSV alert instances whose triple is no
+        #      longer in the profile (so they resolve naturally)
+        current_triples: set[tuple[str, str]] = {
+            (str(q.get("identity") or ""), str(q.get("version") or ""))
+            for q in queries
+        }
+
         envelope, prev_root = alerts._read_with_meta(user_id)
         if envelope.get("_read_error"):
             return {"status": "failed", "new_critical": 0, "audit_events": [],
@@ -607,7 +622,22 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
         audit_events.extend(collision_events)
         pruned_set = set((envelope.get("pruned_fingerprints") or {}).keys())
         critical_to_surface: set[str] = set()
+        # Bundle 3 r4 MAJOR — filter candidates to (identity, version)
+        # still in the current profile. Each phase-A candidate has
+        # exactly one affected_instance (one per query), so drop the
+        # whole candidate when its triple is gone.
+        filtered_candidates: list[dict] = []
         for candidate in phase_a["candidates"]:
+            canon = _canonical_identity(
+                candidate.get("ecosystem"), candidate.get("dep_name"))
+            instances = candidate.get("affected_instances") or []
+            if not instances:
+                continue
+            version = str(instances[0].get("version") or "")
+            if (canon, version) not in current_triples:
+                continue
+            filtered_candidates.append(candidate)
+        for candidate in filtered_candidates:
             fp = candidate["fingerprint"]
             candidate_ids = set(candidate.get("aliases") or []) | {
                 str(candidate.get("osv_primary_id") or "")}
@@ -650,7 +680,11 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
                     critical_to_surface.add(fp)
 
         successful = phase_a["successful"]
-        seen = {candidate["fingerprint"] for candidate in phase_a["candidates"]}
+        # Bundle 3 r4 MAJOR — `seen` and the candidate-has-instance
+        # lookup must consult the FILTERED candidates so resolution
+        # of stale-version instances isn't blocked by a candidate
+        # that no longer represents the user's profile.
+        seen = {candidate["fingerprint"] for candidate in filtered_candidates}
         for fp, row in list(rows.items()):
             # Bundle 3 r1 MAJOR — OSV's resolve logic must NOT touch
             # rows owned by other watch_sources (REGISTRY-* / KEV-*).
@@ -664,13 +698,19 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
             for instance in row.get("affected_instances") or []:
                 triple = (
                     _canonical_identity(row.get("ecosystem"), row.get("dep_name")),
-                    instance.get("version"),
+                    str(instance.get("version") or ""),
                 )
+                # Bundle 3 r4 MAJOR — drop instances whose (identity,
+                # version) is no longer in the user's profile. Without
+                # this, a stale react@16 instance survives forever
+                # because the dep@16 query never runs again.
+                if triple not in current_triples:
+                    continue
                 candidate_has_instance = any(
                     candidate.get("fingerprint") == fp
                     and any(i.get("version") == instance.get("version")
                             for i in candidate.get("affected_instances") or [])
-                    for candidate in phase_a["candidates"]
+                    for candidate in filtered_candidates
                 )
                 if triple in successful and not candidate_has_instance:
                     continue

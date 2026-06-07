@@ -178,8 +178,19 @@ def test_withdrawal_check_persists_cursor_via_checkpoint_blob(monkeypatch, tmp_p
                         lambda uid: {"opted_in": True,
                                      "last_consented_fingerprint": "fp",
                                      "consented_private_deps": []})
-    monkeypatch.setattr(watch_subscriptions, "profile_queries",
-                        lambda profile: [])
+    # Bundle 3 r4 — profile_queries must include the (identity, version)
+    # for the seeded alerts so the version-drift filter doesn't drop
+    # their affected_instances.
+    monkeypatch.setattr(
+        watch_subscriptions, "profile_queries",
+        lambda profile: [
+            {"identity": "npm:lodash", "version": "1.0.0",
+             "name": "lodash", "ecosystem": "npm",
+             "repo_full_names": ["o/r"]},
+            {"identity": "npm:axios", "version": "1.0.0",
+             "name": "axios", "ecosystem": "npm",
+             "repo_full_names": ["o/r"]},
+        ])
     monkeypatch.setattr(watch_subscriptions, "identity_fingerprint",
                         lambda queries: "fp")
     import tech_profile as tp
@@ -737,6 +748,78 @@ def _row_with_dep(eco, name, fp, primary_id, aliases=()):
     }
 
 
+def test_phase_b_drops_candidates_for_versions_not_in_current_profile(
+        monkeypatch):
+    """Bundle 3 r4 MAJOR — identity-only drift check is version-blind.
+    Phase A built a candidate for react@16, but the user upgraded to
+    react@18 before _phase_b_sync ran. The stale react@16 candidate
+    must be DROPPED (not committed) and any prior react@16 instance in
+    an existing OSV alert must RESOLVE because the version is gone."""
+    install_storage(monkeypatch)
+    watch_loop._withdrawal_check_log.clear()
+
+    # Profile under-lock has react@18 only.
+    monkeypatch.setattr(watch_subscriptions, "is_denied", lambda uid: False)
+    monkeypatch.setattr(watch_subscriptions, "read",
+                        lambda uid: {"opted_in": True,
+                                     "consented_private_deps": [],
+                                     "last_consented_fingerprint": "fp"})
+    monkeypatch.setattr(
+        watch_subscriptions, "profile_queries",
+        lambda profile: [{"identity": "npm:react", "version": "18.0.0",
+                          "name": "react", "ecosystem": "npm",
+                          "repo_full_names": []}])
+    monkeypatch.setattr(
+        watch_subscriptions, "identity_fingerprint",
+        lambda queries: "fp")  # identity matches
+    import tech_profile
+    monkeypatch.setattr(tech_profile, "read_profile", lambda uid: {})
+    # Seed an existing OSV alert with a react@16 affected instance.
+    envelope = alerts._empty("alice")
+    envelope["alerts"] = [_row_with_dep(
+        "npm", "react", "fp-react", "GHSA-react-old")]
+    envelope["alerts"][0]["affected_instances"] = [{
+        "version": "16.0.0", "repo_full_names": ["o/app"],
+        "last_seen_ms": 1, "stale": False,
+        "severity_per_instance": "high",
+    }]
+    with tech_profile._profile_lock:
+        envelope_meta, prev_root = alerts._read_with_meta("alice")
+        alerts.commit_locked(
+            "alice", envelope, "seed-react16",
+            prev_root=prev_root,
+            prev_hash=alerts.semantic_hash(envelope_meta),
+            prev_commit_id=envelope_meta.get("commit_id") or "")
+
+    # Phase A returns a stale react@16 candidate (the scan went out
+    # before the user upgraded).
+    stale_candidate = _row_with_dep(
+        "npm", "react", "fp-react-stale", "GHSA-react-old")
+    stale_candidate["affected_instances"] = [{
+        "version": "16.0.0", "repo_full_names": ["o/app"],
+        "last_seen_ms": 5, "stale": False,
+        "severity_per_instance": "high",
+    }]
+    phase_a = {
+        "fetched_at_ms": 10,
+        "query_results": [],
+        "successful": set(),  # no successful (we only fetched the stale
+                              # candidate)
+        "candidates": [stale_candidate],
+        "withdrawals": {},
+        "checkpoint": {},
+    }
+
+    result = watch_loop._phase_b_sync("alice", "scan-1", "fp", phase_a)
+    assert result["status"] == "completed", result
+    rows = alerts.read("alice").get("alerts") or []
+    assert len(rows) == 1
+    # The existing react@16 instance must be dropped (version gone), so
+    # the alert resolves.
+    assert rows[0]["status"] == "resolved", \
+        "stale react@16 instance must resolve when user upgraded to react@18"
+
+
 def test_go_modules_preserve_case_under_collision_merge():
     """Codex r4 CRITICAL — Go module paths are case-sensitive. Two distinct
     modules sharing an advisory alias must NOT collapse."""
@@ -936,8 +1019,19 @@ def test_candidate_insertion_uses_canonical_match(monkeypatch, tmp_path):
                         lambda uid: {"opted_in": True,
                                      "last_consented_fingerprint": "fp",
                                      "consented_private_deps": []})
-    monkeypatch.setattr(watch_subscriptions, "profile_queries",
-                        lambda profile: [])
+    # Bundle 3 r4 — profile_queries must include the canonical (identity,
+    # version) for both the seeded row (1.0) and the incoming candidate
+    # (5.1) so the version-drift filter keeps both.
+    monkeypatch.setattr(
+        watch_subscriptions, "profile_queries",
+        lambda profile: [
+            {"identity": "pypi:zope-interface", "version": "1.0",
+             "name": "zope-interface", "ecosystem": "pypi",
+             "repo_full_names": []},
+            {"identity": "pypi:zope-interface", "version": "5.1",
+             "name": "zope-interface", "ecosystem": "pypi",
+             "repo_full_names": []},
+        ])
     monkeypatch.setattr(watch_subscriptions, "identity_fingerprint",
                         lambda queries: "fp")
     import tech_profile as tp
@@ -1079,7 +1173,30 @@ def test_mixed_ecosystem_identity_boundaries_stay_consistent(monkeypatch, tmp_pa
                         lambda uid: {"opted_in": True,
                                      "last_consented_fingerprint": "fp",
                                      "consented_private_deps": []})
-    monkeypatch.setattr(watch_subscriptions, "profile_queries", lambda profile: [])
+    # Bundle 3 r4 — profile_queries must include the (canonical_identity,
+    # version) for every seeded row + incoming candidate so the version-
+    # drift filter keeps them all. Note: gomod preserves case in
+    # canonical_identity, pypi normalizes to dashes, npm lowercases.
+    monkeypatch.setattr(
+        watch_subscriptions, "profile_queries",
+        lambda profile: [
+            {"identity": dep_identity.canonical_identity(
+                "pypi", "zope-interface"), "version": "1.0",
+             "name": "zope-interface", "ecosystem": "pypi",
+             "repo_full_names": []},
+            {"identity": dep_identity.canonical_identity(
+                "npm", "lodash"), "version": "1.0",
+             "name": "lodash", "ecosystem": "npm",
+             "repo_full_names": []},
+            {"identity": dep_identity.canonical_identity(
+                "gomod", "github.com/Owner/Repo"), "version": "1.0",
+             "name": "github.com/Owner/Repo", "ecosystem": "gomod",
+             "repo_full_names": []},
+            {"identity": dep_identity.canonical_identity(
+                "gomod", "github.com/owner/repo"), "version": "1.0",
+             "name": "github.com/owner/repo", "ecosystem": "gomod",
+             "repo_full_names": []},
+        ])
     monkeypatch.setattr(watch_subscriptions, "identity_fingerprint", lambda queries: "fp")
     import tech_profile as tp
     monkeypatch.setattr(tp, "read_profile", lambda uid: {})
