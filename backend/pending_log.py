@@ -27,6 +27,7 @@ from typing import Iterator
 
 from crypto_helpers import encrypt_b64, decrypt_b64
 import wallet_key
+from encryption_errors import MemoryLocked, WrongKey
 
 
 def _dir() -> Path:
@@ -95,6 +96,14 @@ def read(session_id: str, entity_id: str) -> list[dict]:
             try:
                 plaintext = decrypt_b64(line, key=key, aad=aad)
                 events.append(json.loads(plaintext))
+            except (MemoryLocked, WrongKey):
+                # Commit B Codex r1 MAJOR — broad continue used to
+                # swallow WrongKey, after which finalize_session saw
+                # "empty content" and deleted the pending log,
+                # losing an undecryptable session forever. Surface
+                # the failure to the caller (replay worker queues
+                # per-user OR marks orphan as wrong-key error).
+                raise
             except Exception:
                 continue
     return events
@@ -102,7 +111,8 @@ def read(session_id: str, entity_id: str) -> list[dict]:
 
 def iter_events(session_id: str, entity_id: str) -> Iterator[dict]:
     """Streaming version of `read` — useful when logs grow large.
-    Raises MemoryLocked if the entity_id's key isn't cached."""
+    Raises MemoryLocked / WrongKey if the entity's key can't decrypt
+    the log; other parse errors are skipped per-line."""
     p = _path(session_id, entity_id)
     if not p.exists():
         return
@@ -115,6 +125,8 @@ def iter_events(session_id: str, entity_id: str) -> Iterator[dict]:
                 continue
             try:
                 yield json.loads(decrypt_b64(line, key=key, aad=aad))
+            except (MemoryLocked, WrongKey):
+                raise
             except Exception:
                 continue
 

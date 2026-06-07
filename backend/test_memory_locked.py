@@ -218,6 +218,133 @@ def test_tech_profile_block_degrades_on_lock_when_read_profile_raises(
 # ──────────────────────────────────────────────────────────────────────
 
 
+def test_pending_log_read_propagates_wrong_key(monkeypatch, tmp_path):
+    """Codex r1 MAJOR — broad except used to swallow WrongKey, so
+    finalize_session would see empty content and DELETE the pending log
+    — losing an undecryptable session forever."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    import importlib
+    import pending_log
+    importlib.reload(pending_log)
+    import wallet_key
+    from encryption_errors import WrongKey
+    wallet_key.clear_all()
+    wallet_key.cache_key("alice", _det_key("alice"), now_ms=0)
+    pending_log.append("sess-wk", "alice", "chat", {"x": 1})
+    # Swap the cached key to a DIFFERENT one — decrypt now fails.
+    wallet_key.clear("alice")
+    wallet_key.cache_key("alice", hashlib.sha256(b"different-key").digest(),
+                          now_ms=0)
+    with pytest.raises(WrongKey):
+        pending_log.read("sess-wk", "alice")
+
+
+def test_recover_orphans_flags_wrong_key_separately(monkeypatch, tmp_path):
+    """A wrong-key orphan must be marked wrong_key=True (NOT
+    locked=True) so the boot loop refuses to finalize it."""
+    monkeypatch.setenv("BUDDIES_HOME", str(tmp_path))
+    import importlib
+    import pending_log
+    importlib.reload(pending_log)
+    import summarizer
+    importlib.reload(summarizer)
+    import wallet_key
+    wallet_key.clear_all()
+    wallet_key.cache_key("alice", _det_key("alice"), now_ms=0)
+    pending_log.append("sess-wk", "alice", "lifecycle",
+                        {"event": "start", "user_id": "alice"})
+    # Replace key with a different one.
+    wallet_key.cache_key("alice", hashlib.sha256(b"x").digest(), now_ms=0)
+    orphans = summarizer.recover_orphans()["orphans"]
+    assert len(orphans) == 1
+    o = orphans[0]
+    assert o["wrong_key"] is True
+    assert o["locked"] is False
+
+
+def test_session_summaries_propagates_memory_locked(monkeypatch):
+    """Codex r1 MAJOR — session_summaries used to convert MemoryLocked
+    into an empty list, so /api/memory/sessions returned empty memory
+    when the user just hadn't unlocked. Must raise so the API maps
+    to 412."""
+    install_storage(monkeypatch)
+    import summarizer
+    import wallet_key
+    from encryption_errors import MemoryLocked
+    wallet_key.clear_all()
+    # write_session writes encrypted; needs key.
+    import memory as memory_mod
+    wallet_key.cache_key("alice", _det_key("alice"), now_ms=0)
+    memory_mod.write_session(
+        "sess-locked", "alice", "# md content\n",
+        started_at=1, ended_at=2)
+    wallet_key.clear("alice")
+    with pytest.raises(MemoryLocked):
+        summarizer.session_summaries("alice")
+
+
+def test_memory_context_block_degrades_on_lock(monkeypatch):
+    """Presentation-layer helper for the agent prompt: locked → "" so
+    the agent answers without memory context instead of 500ing."""
+    install_storage(monkeypatch)
+    import summarizer
+    import memory as memory_mod
+    import wallet_key
+    wallet_key.clear_all()
+    wallet_key.cache_key("alice", _det_key("alice"), now_ms=0)
+    memory_mod.write_session(
+        "sess-locked-2", "alice", "# md\n",
+        started_at=1, ended_at=2)
+    wallet_key.clear("alice")
+    # Must NOT raise — should degrade to empty.
+    assert summarizer.memory_context_block("alice") == ""
+
+
+def test_wrong_key_returns_409_through_tasks_endpoint(monkeypatch):
+    """End-to-end: seed a /tasks blob under one key, swap the cache
+    to a different key, GET /tasks must return 409 (NOT 500) with
+    code WRONG_KEY — proving the handler is registered on config_app
+    and the storage path propagates WrongKey instead of swallowing
+    it as a generic 500."""
+    install_storage(monkeypatch)
+    import api
+    import auth
+    import tasks as task_store
+    import wallet_key
+    wallet_key.clear_all()
+    wallet = "0x" + "e" * 40
+    entity_id = "ent-wk-1"
+    conn = auth.get_conn()
+    import time
+    now_ms = int(time.time() * 1000)
+    with auth.write_transaction(conn):
+        conn.execute(
+            "INSERT OR REPLACE INTO users("
+            "wallet, entity_id, created_at_ms, last_login_at_ms, "
+            "migration_kind, is_owner) VALUES (?,?,?,?,?,1)",
+            (wallet, entity_id, now_ms, now_ms, "fresh"))
+    # Seed under key_A.
+    wallet_key.cache_key(entity_id, _det_key(entity_id), now_ms=0)
+    task_store.write_tasks(entity_id, [{
+        "id": "task-wk", "title": "x", "status": "todo",
+        "priority": "P1", "createdBy": "user",
+        "createdAt": 1, "updatedAt": 1,
+        "workOutput": [], "discussion": [], "statusHistory": [],
+    }])
+    # Swap to key_B — decrypt under key_B fails AES-GCM tag.
+    wallet_key.cache_key(
+        entity_id, hashlib.sha256(b"different-wallet-key").digest(),
+        now_ms=0)
+    token = auth.mint_user_token(wallet, entity_id, api._auth_cfg())
+    client = TestClient(api.config_app)
+    res = client.get("/tasks",
+                     cookies={auth.AUTH_COOKIE_NAME: token})
+    assert res.status_code == 409, res.text
+    assert res.json()["code"] == "WRONG_KEY"
+    with auth.write_transaction(conn):
+        conn.execute("DELETE FROM users WHERE wallet=?", (wallet,))
+
+
 def test_412_unlock_message_resolves_wallet_via_users_table(monkeypatch):
     """The handler looks up the wallet from auth.users when the
     storage layer raises MemoryLocked(entity_id). The response body

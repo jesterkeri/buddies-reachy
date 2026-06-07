@@ -288,10 +288,12 @@ def recover_orphans() -> dict:
     # unlocked yet, reading the body raises MemoryLocked; we record
     # the orphan as locked and let the caller retry once that user
     # signs `/api/encryption/derive`.
+    from encryption_errors import MemoryLocked, WrongKey
     orphans: list[dict] = []
     for entity_id, sid in pending_log.active_sessions():
         record = {"session_id": sid, "user_id": entity_id,
-                  "started_at": None, "ended_at": None, "locked": False}
+                  "started_at": None, "ended_at": None,
+                  "locked": False, "wrong_key": False}
         try:
             for ev in pending_log.read(sid, entity_id):
                 if ev.get("kind") != "lifecycle":
@@ -301,14 +303,19 @@ def recover_orphans() -> dict:
                     record["started_at"] = p.get("started_at")
                 elif p.get("event") == "end":
                     record["ended_at"] = p.get("ended_at")
-        except Exception as exc:
-            # MemoryLocked or any other read failure: surface as locked
-            # so the caller queues a retry rather than dropping the log.
-            from encryption_errors import MemoryLocked
-            if isinstance(exc, MemoryLocked):
-                record["locked"] = True
-            # Other exceptions (e.g. corrupted file) also leave the
-            # orphan recorded but timestamps stay None.
+        except MemoryLocked:
+            record["locked"] = True
+        except WrongKey:
+            # Commit B Codex r1 MAJOR — undecryptable orphan (wrong
+            # wallet, signature drift, or AAD-bind tamper). Don't
+            # drop the log; flag for operator review. Subsequent
+            # finalize attempts must NOT touch this orphan or they'd
+            # delete unrecoverable data.
+            record["wrong_key"] = True
+        except Exception:
+            # Corrupt file or other failure: timestamps stay None;
+            # caller can decide whether to attempt finalize.
+            pass
         orphans.append(record)
     return {"orphans": orphans}
 
@@ -401,11 +408,20 @@ def _date_label(ms: int | None) -> str:
 
 def session_summaries(user_id: str) -> tuple[list[dict], list[str]]:
     """The 7-day window flattened to plain dicts for the Settings UI + recall
-    endpoint. Returns (sessions, decrypt_failed_ids)."""
+    endpoint. Returns (sessions, decrypt_failed_ids).
+
+    Commit B Codex r1 MAJOR — MemoryLocked and WrongKey MUST propagate
+    so the API maps them to 412/409. The previous broad except converted
+    a locked/wrong-key state into "empty memory," which was the exact
+    "locked-looks-like-empty" anti-pattern the plan banned.
+    """
     if not user_id:
         return [], []
+    from encryption_errors import MemoryLocked, WrongKey
     try:
         entries, failed = memory.read_window(user_id, days=7)
+    except (MemoryLocked, WrongKey):
+        raise
     except Exception:
         return [], []
     out = []
@@ -444,8 +460,18 @@ def memory_context_block(user_id: str, *, max_sessions: int = 5) -> str:
     Built from the cached briefs — no LLM call. Returns '' when nothing stored.
 
     The preamble carves memory out of the TOOL_HONESTY suffix: live integrations
-    are still roadmap, but persistent memory via 0G storage is REAL and present."""
-    sessions, _ = session_summaries(user_id)
+    are still roadmap, but persistent memory via 0G storage is REAL and present.
+
+    Commit B Codex r1 MAJOR — presentation-layer helper: catch
+    MemoryLocked (and WrongKey) and degrade to empty so the agent
+    prompt simply omits the memory block until the user unlocks.
+    Distinct from session_summaries which is the API-layer reader
+    (propagates the errors)."""
+    from encryption_errors import MemoryLocked, WrongKey
+    try:
+        sessions, _ = session_summaries(user_id)
+    except (MemoryLocked, WrongKey):
+        return ""
     if not sessions:
         return ""
     lines = []

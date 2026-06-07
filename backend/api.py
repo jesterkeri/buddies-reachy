@@ -48,7 +48,7 @@ import watch_loop
 import watch_subscriptions
 import auth
 import wallet_key
-from encryption_errors import MemoryLocked, CryptoStorageError
+from encryption_errors import MemoryLocked, WrongKey, CryptoStorageError
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -548,6 +548,19 @@ async def _crypto_storage_error_handler(_req: Request, exc: CryptoStorageError):
     return JSONResponse(
         status_code=503,
         content={"error": str(exc), "code": "CRYPTO_STORAGE_ERROR"})
+
+
+@core_app.exception_handler(WrongKey)
+async def _wrong_key_handler(_req: Request, exc: WrongKey):
+    """Bundle 4 Codex r1 MAJOR — AES-GCM tag mismatch on decrypt means
+    either cross-wallet access OR wallet signature drift. Surface as
+    409 with WRONG_KEY so the caller can branch on it (e.g. re-prompt
+    the user to confirm which wallet they're using). NEVER let this
+    leak as a 500."""
+    return JSONResponse(
+        status_code=409,
+        content={"error": str(exc) or "key does not decrypt this data",
+                 "code": "WRONG_KEY"})
 
 
 @core_app.post("/api/admin/devices")
@@ -1428,6 +1441,7 @@ config_app.middleware("http")(_auth_middleware)
 # (e.g. /tasks) need the same MemoryLocked/CryptoStorageError mapping
 # as the core_app side. Register the same handlers here.
 config_app.exception_handler(MemoryLocked)(_memory_locked_handler)
+config_app.exception_handler(WrongKey)(_wrong_key_handler)
 config_app.exception_handler(CryptoStorageError)(_crypto_storage_error_handler)
 
 
@@ -1881,6 +1895,12 @@ async def _start_autonomous():
             # now, leave it on disk and log so the operator notices.
             print(f"[memory] orphan sid={sid[:12]}... entity={uid[:8]}... "
                   f"is LOCKED — deferring until user unlocks")
+        elif o.get("wrong_key"):
+            # Commit B Codex r1 MAJOR — undecryptable orphan. Do NOT
+            # attempt finalize; do NOT delete. Operator must inspect.
+            print(f"[memory] orphan sid={sid[:12]}... entity={uid[:8]}... "
+                  f"has WRONG KEY — needs operator review (do not "
+                  f"finalize automatically)")
         elif uid:
             print(f"[memory] recovering orphan session sid={sid[:12]}...")
             asyncio.create_task(_finalize_in_background(

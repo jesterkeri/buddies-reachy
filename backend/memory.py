@@ -38,6 +38,7 @@ from pathlib import Path
 
 from crypto_helpers import encrypt as _encrypt, decrypt as _decrypt, encrypt_b64, decrypt_b64
 import wallet_key
+from encryption_errors import MemoryLocked, WrongKey
 import storage_client
 
 
@@ -115,6 +116,12 @@ def _append_line(path: Path, record: dict, aad: bytes, *, key: bytes) -> None:
 
 
 def _read_all(path: Path, aad: bytes, *, key: bytes) -> list[dict]:
+    """Commit B Codex r1 MAJOR — MemoryLocked and WrongKey MUST
+    propagate; only genuinely corrupted lines (bad base64, bad json)
+    are skipped. The per-line broad-except used to convert a wrong-
+    wallet read into an "empty journal" result, which downstream
+    callers like read_window would then surface as "no memory."
+    """
     if not path.exists():
         return []
     out: list[dict] = []
@@ -125,6 +132,8 @@ def _read_all(path: Path, aad: bytes, *, key: bytes) -> list[dict]:
                 continue
             try:
                 out.append(json.loads(decrypt_b64(line, key=key, aad=aad)))
+            except (MemoryLocked, WrongKey):
+                raise
             except Exception:
                 continue  # skip corrupted/foreign lines
     return out
@@ -271,6 +280,7 @@ def read_window(user_id: str, *, days: int = 7,
 
     out: list[SessionEntry] = []
     failed: list[str] = []
+    user_key = _user_key(user_id)  # raises MemoryLocked early if locked
     for e in live:
         try:
             ct = storage_client.get(e.root_hash)
@@ -278,12 +288,19 @@ def read_window(user_id: str, *, days: int = 7,
                 failed.append(e.session_id)
                 continue
             pt = _decrypt(
-                ct, key=_user_key(user_id),
+                ct, key=user_key,
                 aad=_aad_session(user_id, e.session_id),
             ).decode("utf-8")
             e.md = pt
             e.front_matter = _parse_front_matter(pt)
             out.append(e)
+        except (MemoryLocked, WrongKey):
+            # Commit B Codex r1 MAJOR — wrong-key on a single session
+            # means the user is reading with the wrong wallet (or the
+            # row was encrypted under a now-rotated key). Surface to
+            # the API as 409 rather than silently flagging the session
+            # as "failed" alongside genuine corruption.
+            raise
         except Exception:
             failed.append(e.session_id)
     return out, failed
