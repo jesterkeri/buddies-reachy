@@ -195,9 +195,63 @@ def _normalize_alert(query: dict, lookup: dict, fetched_at_ms: int,
     }
 
 
+def _coalesce_by_fingerprint(new_rows: list[dict]) -> list[dict]:
+    """Bundle 3 r1 MAJOR — _fingerprint is dep-level; if a user has
+    react@16 and react@17 the second normalized row would replace the
+    first. Coalesce candidates with the same fingerprint by unioning
+    affected_instances (one per version) and keeping the highest
+    overall severity."""
+    by_fp: dict[str, dict] = {}
+    for candidate in new_rows:
+        fp = candidate["fingerprint"]
+        prior = by_fp.get(fp)
+        if not prior:
+            by_fp[fp] = dict(candidate)
+            continue
+        # Union affected_instances by version (keep highest per-instance
+        # severity if both supply the same version).
+        merged_instances: dict[str, dict] = {}
+        for instance in (prior.get("affected_instances") or []
+                          ) + (candidate.get("affected_instances") or []):
+            version = instance.get("version")
+            existing = merged_instances.get(version)
+            if existing is None:
+                merged_instances[version] = dict(instance)
+                continue
+            existing["repo_full_names"] = sorted(set(
+                (existing.get("repo_full_names") or []) +
+                (instance.get("repo_full_names") or [])))
+            sev_a = str(existing.get("severity_per_instance") or "unknown")
+            sev_b = str(instance.get("severity_per_instance") or "unknown")
+            if (_SEVERITY_RANK_LOCAL.get(sev_b, 0) >
+                    _SEVERITY_RANK_LOCAL.get(sev_a, 0)):
+                existing["severity_per_instance"] = sev_b
+        prior["affected_instances"] = list(merged_instances.values())
+        # Overall severity = max across instances.
+        prior_overall = str(prior.get("severity") or "unknown")
+        cand_overall = str(candidate.get("severity") or "unknown")
+        if (_SEVERITY_RANK_LOCAL.get(cand_overall, 0) >
+                _SEVERITY_RANK_LOCAL.get(prior_overall, 0)):
+            prior["severity"] = cand_overall
+        # Evidence: keep whichever is the higher-severity candidate's.
+        if (_SEVERITY_RANK_LOCAL.get(cand_overall, 0) >=
+                _SEVERITY_RANK_LOCAL.get(prior_overall, 0)):
+            prior["raw_evidence"] = candidate["raw_evidence"]
+    return list(by_fp.values())
+
+
+# Mirror the OSV severity rank locally so we don't import a private from
+# watch_loop.
+_SEVERITY_RANK_LOCAL = {
+    "unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4,
+}
+
+
 def scan_user(user_id: str) -> dict:
     """Run a registry scan for one user. Honors the watch_subscriptions
-    opt-in / consent contract; returns early if not opted in.
+    opt-in / consent contract AND rechecks it under _profile_lock before
+    commit (Bundle 3 r1 MAJOR — consent/profile can change between fetch
+    and commit; OSV's _phase_b_sync does this and we mirror the pattern).
 
     NOT single-flight against itself across threads at the source-module
     level — the caller (api.py) is responsible for that. We DO guard
@@ -215,6 +269,11 @@ def scan_user(user_id: str) -> dict:
             return {"status": "opted_out"}
         profile = tech_profile.read_profile(user_id)
         all_queries = watch_subscriptions.profile_queries(profile)
+        # Bundle 3 r1 MAJOR — capture the identity fingerprint at fetch
+        # time so the commit-time recheck can detect dependency-set
+        # drift.
+        expected_identity_fp = watch_subscriptions.identity_fingerprint(
+            all_queries)
         private_opt_ins = set(sub.get("consented_private_deps") or [])
         queries = [
             q for q in all_queries
@@ -228,6 +287,11 @@ def scan_user(user_id: str) -> dict:
         fetched_at = alerts.now_ms()
         npm_ok = pypi_ok = True
         new_rows: list[dict] = []
+        # Bundle 3 r1 MAJOR — track which lookups SUCCEEDED. A
+        # rate-limited / 5xx / network-error lookup must NOT be allowed
+        # to resolve a prior alert; only a successful lookup that
+        # returns "no longer flagged" counts as resolution evidence.
+        successful_fps: set[str] = set()
         try:
             with httpx.Client(timeout=TIMEOUT_SECONDS,
                               follow_redirects=False) as client:
@@ -242,6 +306,8 @@ def scan_user(user_id: str) -> dict:
                         if lookup.get("error"):
                             pypi_ok = False
                             continue
+                    fp = _fingerprint(query["ecosystem"], query["name"])
+                    successful_fps.add(fp)
                     severity, reason = _severity_for_outdated(
                         query["ecosystem"], query["version"],
                         lookup.get("latest") or "",
@@ -255,8 +321,28 @@ def scan_user(user_id: str) -> dict:
             scan_status.set_source(SOURCE_ID_NPM, available=npm_ok)
             scan_status.set_source(SOURCE_ID_PYPI, available=pypi_ok)
 
+        # Bundle 3 r1 MAJOR — coalesce multi-version-of-same-dep
+        # candidates before commit so react@16 + react@17 land as one
+        # row with both versions in affected_instances.
+        new_rows = _coalesce_by_fingerprint(new_rows)
+
         # Commit: upsert by fingerprint, leave OSV / KEV rows untouched.
         with tech_profile._profile_lock:
+            # Bundle 3 r1 MAJOR — recheck consent + identity drift under
+            # the lock. If the user opted out or the dependency set
+            # changed during the fetch window, abort the commit.
+            sub_now = watch_subscriptions.read(user_id)
+            if (watch_subscriptions.is_denied(user_id)
+                    or not sub_now.get("opted_in")):
+                return {"status": "opted_out"}
+            profile_now = tech_profile.read_profile(user_id)
+            current_identity_fp = watch_subscriptions.identity_fingerprint(
+                watch_subscriptions.profile_queries(profile_now))
+            if current_identity_fp != expected_identity_fp:
+                return {"status": "consent_drift",
+                        "expected": expected_identity_fp,
+                        "current": current_identity_fp}
+
             envelope, prev_root = alerts._read_with_meta(user_id)
             if envelope.get("_read_error"):
                 return {"status": "failed",
@@ -288,14 +374,17 @@ def scan_user(user_id: str) -> dict:
                     added_or_updated += 1
                     if candidate["severity"] == "critical":
                         new_critical += 1
-            # Resolve rows whose dep is no longer flagged. Only touch
-            # rows that originated from this source (synthetic id prefix).
+            # Resolve rows whose dep was successfully re-checked and is
+            # no longer flagged. Only touch REGISTRY-prefixed rows.
+            # Bundle 3 r1 MAJOR — a row whose dep failed to look up this
+            # scan MUST stay active; we have no evidence it's resolved.
             seen_fps = {row["fingerprint"] for row in new_rows}
             for fp, row in list(rows.items()):
                 synthetic = str(row.get("osv_primary_id") or "")
                 if not synthetic.startswith("REGISTRY-"):
                     continue
-                if fp not in seen_fps and row.get("status") == "active":
+                if (fp in successful_fps and fp not in seen_fps
+                        and row.get("status") == "active"):
                     row["status"] = "resolved"
                     row["resolved_at_ms"] = fetched_at
             envelope["alerts"] = [alerts._cap_alert(r)
@@ -309,6 +398,7 @@ def scan_user(user_id: str) -> dict:
             "alerts_added": added_or_updated,
             "alerts_total": len(envelope["alerts"]),
             "queries": len(queries),
+            "successful_lookups": len(successful_fps),
             "new_critical": new_critical,
             "commit": commit,
         }

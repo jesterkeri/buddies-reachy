@@ -30,6 +30,36 @@ def test_real_scan_publishes_count_only_critical(monkeypatch):
         "CRITICAL: 2 new OSV advisories require review in the ALERTS tab.")
 
 
+def test_is_osv_row_excludes_registry_and_kev():
+    """Bundle 3 r1 MAJOR — OSV resolve + withdrawal-check must never
+    treat REGISTRY-* or KEV-* rows as OSV-owned."""
+    assert watch_loop._is_osv_row({"osv_primary_id": "GHSA-abcd"})
+    assert watch_loop._is_osv_row({"osv_primary_id": "CVE-2026-1"})
+    assert not watch_loop._is_osv_row({"osv_primary_id": "REGISTRY-NPM-react"})
+    assert not watch_loop._is_osv_row({"osv_primary_id": "KEV-CVE-2026-9"})
+    assert not watch_loop._is_osv_row({"osv_primary_id": ""})
+    assert not watch_loop._is_osv_row({})
+
+
+def test_select_withdrawal_checks_skips_non_osv_rows():
+    """Bundle 3 r1 MAJOR — OSV withdrawal poll must not flip
+    source_status on REGISTRY-* / KEV- rows."""
+    envelope = {
+        "alerts": [
+            {"fingerprint": "osv-1", "osv_primary_id": "GHSA-1",
+             "status": "active"},
+            {"fingerprint": "reg-1", "osv_primary_id": "REGISTRY-NPM-react",
+             "status": "active"},
+            {"fingerprint": "kev-1", "osv_primary_id": "KEV-CVE-2026-9",
+             "status": "active"},
+        ],
+    }
+    selected = watch_loop._select_withdrawal_checks(envelope, {}, 0)
+    selected_fps = {row["fingerprint"] for row in selected}
+    assert selected_fps == {"osv-1"}, \
+        "REGISTRY/KEV rows must not be picked for OSV withdrawal checks"
+
+
 def test_consent_drift_stops_before_outbound_scan(monkeypatch):
     called = False
     monkeypatch.setattr(watch_subscriptions, "read", lambda uid: {
@@ -674,9 +704,13 @@ def test_phase_a_hot_cache_wins_over_stale_checkpoint(monkeypatch, tmp_path):
     # Codex r4 MINOR-6 — verify SELECTION actually consults the merged
     # view. fp_b at t=100 is older than fp_a at t=500, so fp_b should
     # be polled first regardless of dict insertion order.
+    # Bundle 3 r1 — _select_withdrawal_checks now gates to OSV-owned
+    # rows; set osv_primary_id so these test rows pass that gate.
     envelope = {"alerts": [
-        {"fingerprint": "fp_a", "status": "active"},
-        {"fingerprint": "fp_b", "status": "active"},
+        {"fingerprint": "fp_a", "status": "active",
+         "osv_primary_id": "GHSA-fp-a"},
+        {"fingerprint": "fp_b", "status": "active",
+         "osv_primary_id": "GHSA-fp-b"},
     ]}
     user_cache = {fp: ts for (uid, fp), ts in watch_loop._withdrawal_check_log.items()
                   if uid == "alice"}

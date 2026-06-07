@@ -304,3 +304,123 @@ def test_scan_user_single_flight_per_user(monkeypatch):
         assert result["status"] == "already_running"
     finally:
         registry.clear_for_tests()
+
+
+# --- Bundle 3 Codex r1 MAJOR coverage ---
+
+def test_fetch_failure_does_not_resolve_prior_alert(monkeypatch):
+    """r1 MAJOR — a registry fetch error must NOT resolve the prior
+    REGISTRY-* row. Resolution requires a successful re-check that
+    confirms the dep is no longer flagged."""
+    install_storage(monkeypatch)
+    registry.clear_for_tests()
+    _seed_profile("alice", [("npm", "react", "16.0.0")])
+    _opt_in("alice")
+
+    # First scan: succeeds, flags react@16 as outdated.
+    monkeypatch.setattr(
+        registry.httpx, "Client",
+        lambda **kw: _FakeClient(npm_responses={"react": {
+            "dist-tags": {"latest": "18.0.0"},
+            "versions": {"18.0.0": {}},
+        }}))
+    registry.scan_user("alice")
+    assert (alerts.read("alice").get("alerts") or [])[0]["status"] == "active"
+
+    # Second scan: registry returns nothing for react → fetch error.
+    class _ErrClient(_FakeClient):
+        def get(self, url, *args, **kwargs):
+            raise RuntimeError("simulated 502")
+    monkeypatch.setattr(
+        registry.httpx, "Client", lambda **kw: _ErrClient())
+    registry.scan_user("alice")
+    rows = alerts.read("alice").get("alerts") or []
+    assert rows[0]["status"] == "active", \
+        "fetch failure must not flip status to resolved"
+
+
+def test_coalesce_two_versions_same_dep_unions_instances(monkeypatch):
+    """r1 MAJOR — react@16 and react@17 produce candidates with the
+    same dep-level fingerprint. Without coalesce, second overwrites
+    first. With coalesce, both versions land in affected_instances."""
+    install_storage(monkeypatch)
+    registry.clear_for_tests()
+    # Two sources for react, two versions.
+    profile = {
+        "schema_version": tech_profile.SCHEMA_VERSION,
+        "user_id": "alice",
+        "updated_at": 0,
+        "repos_seen": ["owner/test"],
+        "deps": {
+            "npm:react": {
+                "ecosystem": "npm",
+                "name": "react",
+                "versions": ["16.0.0", "17.0.0"],
+                "sources": [
+                    {"version": "16.0.0", "repo": "owner/app1",
+                     "last_seen": 0, "first_seen": 0},
+                    {"version": "17.0.0", "repo": "owner/app2",
+                     "last_seen": 0, "first_seen": 0},
+                ],
+            },
+        },
+        "services": {},
+        "languages": {},
+    }
+    with tech_profile._profile_lock:
+        tech_profile._write_profile("alice", profile)
+    _opt_in("alice")
+
+    monkeypatch.setattr(
+        registry.httpx, "Client",
+        lambda **kw: _FakeClient(npm_responses={"react": {
+            "dist-tags": {"latest": "19.0.0"},
+            "versions": {"19.0.0": {}},
+        }}))
+
+    result = registry.scan_user("alice")
+    assert result["status"] == "completed"
+    assert result["queries"] == 2
+    rows = alerts.read("alice").get("alerts") or []
+    assert len(rows) == 1, "two versions must coalesce to one row"
+    versions = sorted(
+        i.get("version") for i in rows[0]["affected_instances"])
+    assert versions == ["16.0.0", "17.0.0"], \
+        "both versions must appear in affected_instances"
+
+
+def test_consent_drift_aborts_commit(monkeypatch):
+    """r1 MAJOR — if the user's dependency set changes between fetch
+    and commit, scan_user must abort with consent_drift instead of
+    committing stale data."""
+    install_storage(monkeypatch)
+    registry.clear_for_tests()
+    _seed_profile("alice", [("npm", "react", "16.0.0")])
+    _opt_in("alice")
+
+    # Patch identity_fingerprint so the recheck under the lock returns
+    # a different fingerprint than the one captured at fetch time.
+    real_fingerprint = watch_subscriptions.identity_fingerprint
+    calls = {"n": 0}
+    def _drift_fp(queries):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "INITIAL"
+        return "DRIFTED"
+    monkeypatch.setattr(
+        watch_subscriptions, "identity_fingerprint", _drift_fp)
+
+    monkeypatch.setattr(
+        registry.httpx, "Client",
+        lambda **kw: _FakeClient(npm_responses={"react": {
+            "dist-tags": {"latest": "18.0.0"},
+            "versions": {"18.0.0": {}},
+        }}))
+
+    result = registry.scan_user("alice")
+    assert result["status"] == "consent_drift"
+    # State unchanged.
+    assert (alerts.read("alice").get("alerts") or []) == []
+    # Restore.
+    monkeypatch.setattr(
+        watch_subscriptions, "identity_fingerprint", real_fingerprint)

@@ -38,6 +38,19 @@ _SEVERITY_RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _STATUS_RANK = {"active": 0, "resolved": 1, "withdrawn": 2}
 _MIN_WATCH_INTERVAL_SEC = 60
 
+# Bundle 3 r1 MAJOR — the OSV scan's resolve loop and withdrawal-check
+# selection used to touch EVERY active alert, including REGISTRY-* and
+# KEV-* rows owned by the other watch_sources modules. A registry-flagged
+# react@16.0.0 could get resolved by an OSV success on that dep+version,
+# and KEV rows could get their source_status flipped by an OSV vuln
+# fetch. Gate both surfaces to OSV-owned rows only.
+_NON_OSV_PREFIXES = ("REGISTRY-", "KEV-")
+
+
+def _is_osv_row(row: dict) -> bool:
+    primary = str(row.get("osv_primary_id") or "")
+    return bool(primary) and not primary.startswith(_NON_OSV_PREFIXES)
+
 # Codex r5 CRITICAL — dep identity normalization lives in dep_identity so
 # every site (profile_queries, _fingerprint, _merge_existing_collisions,
 # candidate-loop alias check) shares one contract. Local re-exports keep
@@ -506,8 +519,10 @@ def _select_withdrawal_checks(envelope: dict, checkpoint: dict[str, int],
     """Pick the 25 oldest-checked active alerts. Checkpoint is the per-user
     {fingerprint: last_checked_ms} map loaded in phase A. Codex r2 M3 + M5:
     no row-level timestamp consulted; cache is per-user via the checkpoint."""
+    # Bundle 3 r1 MAJOR — exclude REGISTRY-/KEV- rows so an OSV
+    # withdrawal fetch can't flip a non-OSV row's source_status.
     active = [row for row in envelope.get("alerts") or []
-              if row.get("status") == "active"]
+              if row.get("status") == "active" and _is_osv_row(row)]
     active.sort(key=lambda row: int(checkpoint.get(row.get("fingerprint"), 0)))
     old = [row for row in active
            if now_ms - int(checkpoint.get(row.get("fingerprint"), 0))
@@ -637,6 +652,11 @@ def _phase_b_sync(user_id: str, scan_id: str, expected_identity_fp: str,
         successful = phase_a["successful"]
         seen = {candidate["fingerprint"] for candidate in phase_a["candidates"]}
         for fp, row in list(rows.items()):
+            # Bundle 3 r1 MAJOR — OSV's resolve logic must NOT touch
+            # rows owned by other watch_sources (REGISTRY-* / KEV-*).
+            # Each source owns the resolve lifecycle for its own rows.
+            if not _is_osv_row(row):
+                continue
             # A conclusive OSV result for one exact dependency version may remove
             # that version while another version remains affected. Reconcile at
             # affected-instance granularity before deciding alert lifecycle.

@@ -295,3 +295,34 @@ def test_scan_user_single_flight_per_user(monkeypatch):
         assert result["status"] == "already_running"
     finally:
         kev.clear_for_tests()
+
+
+def test_consent_drift_aborts_commit(monkeypatch):
+    """Bundle 3 r1 MAJOR — KEV must recheck identity fingerprint under
+    _profile_lock so a profile change during fetch aborts the commit."""
+    install_storage(monkeypatch)
+    kev.clear_for_tests()
+    _seed_profile_with_services("alice", ["openssl"])
+    _opt_in("alice")
+
+    real_fingerprint = watch_subscriptions.identity_fingerprint
+    calls = {"n": 0}
+    def _drift_fp(queries):
+        calls["n"] += 1
+        return "INITIAL" if calls["n"] == 1 else "DRIFTED"
+    monkeypatch.setattr(
+        watch_subscriptions, "identity_fingerprint", _drift_fp)
+
+    payload = _kev_payload([{
+        "cveID": "CVE-2026-9999",
+        "vendorProject": "OpenSSL", "product": "OpenSSL",
+        "vulnerabilityName": "test", "dateAdded": "2026-05-01",
+    }])
+    monkeypatch.setattr(
+        kev.httpx, "Client", lambda **kw: _FakeClient(payload))
+
+    result = kev.scan_user("alice")
+    assert result["status"] == "consent_drift"
+    assert (alerts.read("alice").get("alerts") or []) == []
+    monkeypatch.setattr(
+        watch_subscriptions, "identity_fingerprint", real_fingerprint)

@@ -170,6 +170,13 @@ def scan_user(user_id: str) -> dict:
         if not aliases:
             return {"status": "completed", "alerts_added": 0,
                     "matches": 0, "feed_entries": 0}
+        # Bundle 3 r1 MAJOR — capture identity fingerprint at fetch time
+        # so the commit-time recheck can detect dependency-set drift.
+        # KEV is service-driven but profile_queries covers the dep
+        # surface; if THAT changes we still consider it drift because
+        # the same user has reconsented on a different shape.
+        expected_identity_fp = watch_subscriptions.identity_fingerprint(
+            watch_subscriptions.profile_queries(profile))
 
         fetched_at = alerts.now_ms()
         try:
@@ -203,6 +210,21 @@ def scan_user(user_id: str) -> dict:
                     for service, entry in matches]
 
         with tech_profile._profile_lock:
+            # Bundle 3 r1 MAJOR — recheck consent + identity drift under
+            # the lock. If the user opted out or the dep set changed
+            # during fetch, abort.
+            sub_now = watch_subscriptions.read(user_id)
+            if (watch_subscriptions.is_denied(user_id)
+                    or not sub_now.get("opted_in")):
+                return {"status": "opted_out"}
+            profile_now = tech_profile.read_profile(user_id)
+            current_identity_fp = watch_subscriptions.identity_fingerprint(
+                watch_subscriptions.profile_queries(profile_now))
+            if current_identity_fp != expected_identity_fp:
+                return {"status": "consent_drift",
+                        "expected": expected_identity_fp,
+                        "current": current_identity_fp}
+
             envelope, prev_root = alerts._read_with_meta(user_id)
             if envelope.get("_read_error"):
                 return {"status": "failed",
