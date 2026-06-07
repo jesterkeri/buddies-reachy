@@ -1,18 +1,26 @@
 """Per-agent 0G model configuration.
 
-All inference runs on 0G Direct/Advanced (no bring-your-own-key — bundled
-inference is the product's subscription model). Each agent maps to a 0G provider
-sub-account via three env vars; if an agent's specific vars are unset it falls
-back to the shared default (the already-funded GLM-5-FP8 sub-account). This makes
-the funding-preflight collapse branches (§7) work with zero code change:
-  - 3-model branch: set Radar/Bounty -> gpt-oss, Chief/Buddy -> Qwen3 env vars.
-  - GLM-only branch: set nothing; every agent falls back to the GLM default.
+All inference runs on 0G (no bring-your-own-key — bundled inference is the
+product's commerce model). Two supported modes:
 
-Env per agent (AGENT is the upper-snake name, e.g. BOUNTY_HUNTER):
-    OG_KEY_<AGENT>        app-sk- token for that agent's provider sub-account
-    OG_BASE_URL_<AGENT>   provider /v1 proxy URL from get-secret
-    OG_MODEL_<AGENT>      canonical model string
-Shared fallback: OG_KEY / OG_BASE_URL / OG_MODEL (the GLM-5 default).
+Router mode (preferred for MVP / testing phase). One unified balance funds
+every agent's inference; per-agent model selection still varies via
+OG_MODEL_<AGENT>. Devs don't fund anything — Joshua funds the Router
+balance and the chain debits per call.
+    OG_ROUTER_KEY           Router API key (one for the whole app)
+    OG_ROUTER_BASE_URL      Router endpoint (one for the whole app)
+    OG_MODEL_<AGENT>        per-agent model id (or shared OG_MODEL)
+
+Direct SDK mode (legacy / pre-Router). Each agent has its own provider
+sub-account with a 1+ 0G collateral floor. Kept for backwards compat
+while Joshua provisions the Router account.
+    OG_KEY_<AGENT>          app-sk- token for that agent's sub-account
+    OG_BASE_URL_<AGENT>     provider /v1 proxy URL from get-secret
+    OG_MODEL_<AGENT>        canonical model string
+Shared fallback: OG_KEY / OG_BASE_URL / OG_MODEL.
+
+Router mode takes precedence when BOTH OG_ROUTER_KEY and OG_ROUTER_BASE_URL
+are set, so flipping over is a config-only change with no code edits.
 
 Addresses/tokens are trimmed (Vercel-style paste-newline guard).
 """
@@ -53,18 +61,43 @@ class ModelConfig:
 
 
 def load_model_config(agent_name: str) -> ModelConfig:
-    """Resolve an agent's 0G model config: agent-specific env, else shared default."""
+    """Resolve an agent's 0G model config.
+
+    Router mode (OG_ROUTER_KEY + OG_ROUTER_BASE_URL set) takes precedence:
+    all agents share the Router endpoint + key; only the model id varies.
+    Otherwise fall back to per-agent Direct SDK env vars (OG_KEY_<AGENT>
+    etc.) with shared OG_* as the legacy default.
+    """
     s = _slug(agent_name)
+    model = _env(f"OG_MODEL_{s}", "OG_MODEL")
+
+    # Router mode — preferred for MVP.
+    router_key = _env("OG_ROUTER_KEY")
+    router_url = _env("OG_ROUTER_BASE_URL")
+    if router_key and router_url:
+        if not model:
+            raise RuntimeError(
+                f"{agent_name}: Router mode is set (OG_ROUTER_KEY + "
+                f"OG_ROUTER_BASE_URL) but OG_MODEL_{s} / shared OG_MODEL "
+                f"is missing. Set one to pick the model for this agent."
+            )
+        return ModelConfig(agent=agent_name, api_key=router_key,
+                           base_url=router_url, model=model)
+
+    # Direct SDK mode (legacy).
     api_key = _env(f"OG_KEY_{s}", "OG_KEY")
     base_url = _env(f"OG_BASE_URL_{s}", "OG_BASE_URL")
-    model = _env(f"OG_MODEL_{s}", "OG_MODEL")
-    missing = [n for n, v in [("key", api_key), ("base_url", base_url), ("model", model)] if not v]
+    missing = [n for n, v in
+               [("key", api_key), ("base_url", base_url), ("model", model)]
+               if not v]
     if missing:
         raise RuntimeError(
             f"{agent_name}: missing 0G config ({', '.join(missing)}). "
-            f"Set OG_*_{s} or the shared OG_* fallback in .env."
+            f"Set OG_ROUTER_KEY + OG_ROUTER_BASE_URL for Router mode, or "
+            f"OG_*_{s} / shared OG_* for Direct SDK mode."
         )
-    return ModelConfig(agent=agent_name, api_key=api_key, base_url=base_url, model=model)
+    return ModelConfig(agent=agent_name, api_key=api_key, base_url=base_url,
+                       model=model)
 
 
 def all_model_configs() -> dict[str, ModelConfig]:

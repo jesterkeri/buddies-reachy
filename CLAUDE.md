@@ -38,8 +38,18 @@ cd frontend && npm install && npm run dev       # :5173, proxies /api -> :3000
 
 ## Models (all 0G, verify strings live on pc.0g.ai)
 Hawk -> GLM-5-FP8 (funded). Radar+Bounty -> gpt-oss-120b. Chief+Buddy -> Qwen3-instruct.
-Per-agent env `OG_{KEY,BASE_URL,MODEL}_<AGENT>`; missing falls back to shared `OG_*`
-(GLM-5). Reasoning models need max_tokens>=2000.
+Reasoning models need max_tokens>=2000.
+
+**Two supported config modes** (config.py auto-selects):
+- **Router mode (MVP / preferred):** `OG_ROUTER_KEY` + `OG_ROUTER_BASE_URL` once for
+  the whole app; per-agent `OG_MODEL_<AGENT>` picks the model. One Joshua-funded
+  balance, devs fund nothing.
+- **Direct SDK mode (legacy):** per-agent `OG_{KEY,BASE_URL,MODEL}_<AGENT>`; missing
+  falls back to shared `OG_*`. Each agent has its own provider sub-account with a
+  1+ 0G collateral floor.
+
+Router takes precedence when both pairs are set; partial Router setup
+(only one of the two router vars) falls back to Direct.
 
 ## Endpoint contract
 Core (:3000): `/api/agents`, `/api/agents/:id/worlds` (no-op), `/api/messaging/sessions`,
