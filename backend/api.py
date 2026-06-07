@@ -47,6 +47,8 @@ import scan_status
 import watch_loop
 import watch_subscriptions
 import auth
+import wallet_key
+from encryption_errors import MemoryLocked
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
@@ -131,6 +133,7 @@ _BODY_CAPS = {
                                        # post-normalize, 768KB pre-normalize covers
                                        # the same payload with dropped-entry headroom.
     ("POST", "/tasks/resume"): 1024,
+    ("POST", "/api/encryption/derive"): 4 * 1024,   # #58 — signature only
     ("POST", "/config"): 64 * 1024,
     ("POST", "/config/test"): 64 * 1024,
     ("POST", "/session"): 64 * 1024,
@@ -367,8 +370,11 @@ async def auth_login(req: Request):
 
 @core_app.post("/api/auth/logout")
 async def auth_logout(req: Request):
-    _, _, claims = _require_auth(req)
+    _, entity_id, claims = _require_auth(req)
     auth.revoke_token(auth.get_conn(), claims["jti"], int(claims["exp"]) * 1000)
+    # #58 — evict the cached memory key on explicit logout so the next
+    # session must re-derive via /api/encryption/derive.
+    wallet_key.clear(entity_id)
     response = JSONResponse({"ok": True})
     response.delete_cookie(auth.AUTH_COOKIE_NAME, path="/")
     return response
@@ -378,6 +384,139 @@ async def auth_logout(req: Request):
 async def auth_me(req: Request):
     wallet, entity_id, _ = _require_auth(req)
     return {"wallet": wallet, "entity_id": entity_id, "is_owner": True}
+
+
+# ────────────────────────────────────────────────────────────────────────
+# #58 — wallet-derived encryption key endpoint
+# ────────────────────────────────────────────────────────────────────────
+
+
+@core_app.post("/api/encryption/derive")
+async def encryption_derive(req: Request):
+    """Accept an EIP-191 signature over the canonical memory-key message,
+    verify the signer matches the authenticated wallet, HKDF the
+    signature into a 32-byte key, and cache it under the user's entity_id.
+
+    The wallet's verifier (one-way HMAC fingerprint of the key) is
+    persisted in SQLite on first unlock; subsequent unlocks verify the
+    candidate verifier matches. A mismatch (i.e. the wallet returned a
+    different signature than last time) returns 409 instead of silently
+    corrupting future encryptions.
+
+    Device tokens are explicitly rejected — only the wallet owner can
+    unlock.
+    """
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    wallet, entity_id, _ = _require_auth(req)
+    body = await _json_body(req)
+    signature = str(body.get("signature") or "").strip()
+    if not signature:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "missing signature", "code": "MISSING_SIGNATURE"})
+    # Server reconstructs the canonical message from the authenticated
+    # wallet — never trust client-supplied message bytes.
+    canonical_message = wallet_key.message_for(wallet)
+    try:
+        recovered = wallet_key.recover_signer(canonical_message, signature)
+    except Exception as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"malformed signature: {exc}",
+                     "code": "MALFORMED_SIGNATURE"})
+    if recovered != wallet.lower():
+        return JSONResponse(
+            status_code=403,
+            content={"error": "recovered signer does not match authenticated wallet",
+                     "code": "SIGNATURE_OWNER_MISMATCH"})
+    try:
+        derived = wallet_key.derive_key(wallet, signature)
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "could not derive key from signature",
+                     "code": "DERIVATION_FAILED"})
+    candidate_verifier = wallet_key.verifier_for(derived)
+    conn = auth.get_conn()
+    now_ms = int(time.time() * 1000)
+    existing = auth.read_wallet_verifier(conn, wallet)
+    if existing is None:
+        auth.write_wallet_verifier(conn, wallet, candidate_verifier, now_ms)
+        verifier_status = "first_time"
+    else:
+        if not wallet_key.verifiers_match(existing, candidate_verifier):
+            # IMPORTANT: do NOT cache the derived key on mismatch — that
+            # would silently start encrypting under a key that won't
+            # decrypt prior data.
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "wallet returned a different signature than "
+                             "previously recorded; v1 cannot recover memory "
+                             "in this state",
+                    "code": "KEY_VERIFIER_MISMATCH",
+                })
+        verifier_status = "matched"
+    wallet_key.cache_key(entity_id, derived, now_ms=now_ms)
+    return {"ok": True, "verifier_status": verifier_status}
+
+
+# ──────────────────────────────────────────────────────────────────────
+# #58 Step 0 — probe endpoint (BUDDIES_PROBE=1 only; never in prod)
+# ──────────────────────────────────────────────────────────────────────
+
+if os.environ.get("BUDDIES_PROBE") == "1":
+    _PROBE_DIR = os.path.join(
+        os.environ.get("BUDDIES_HOME", os.path.expanduser("~/.buddies")),
+        "probe_artifacts",
+    )
+
+    @core_app.post("/api/_probe/wallet-compat")
+    async def _probe_wallet_compat(req: Request):
+        """Capture a wallet signature for the Step 0 determinism gate.
+
+        Does NOT derive a key, write a verifier, or touch the cache.
+        Just appends `{wallet, signature, ts_ms, browser_session_id}` to
+        an artifact file the verifier script consumes. Disabled unless
+        BUDDIES_PROBE=1 is set in the environment.
+        """
+        if deny := _check_same_origin(req):
+            return JSONResponse(status_code=403, content={"error": deny})
+        wallet, _, _ = _require_auth(req)
+        body = await _json_body(req)
+        signature = str(body.get("signature") or "").strip()
+        browser_session = str(body.get("browser_session_id") or "").strip()
+        if not signature or not browser_session:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "signature and browser_session_id required"})
+        os.makedirs(_PROBE_DIR, exist_ok=True)
+        artifact = os.path.join(_PROBE_DIR, f"{wallet.lower()}.jsonl")
+        entry = {
+            "wallet": wallet.lower(),
+            "signature": signature,
+            "ts_ms": int(time.time() * 1000),
+            "browser_session_id": browser_session,
+        }
+        with open(artifact, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+        return {"ok": True, "captured_to": artifact}
+
+
+@core_app.exception_handler(MemoryLocked)
+async def _memory_locked_handler(_req: Request, exc: MemoryLocked):
+    """Translate uncaught MemoryLocked at any storage call site into a
+    412 with the exact unlock_message the wallet needs to sign."""
+    wallet = exc.wallet or ""
+    return JSONResponse(
+        status_code=412,
+        content={
+            "error": "memory locked",
+            "code": "MEMORY_LOCKED",
+            "wallet": wallet,
+            "unlock_message": wallet_key.message_for(wallet) if wallet else "",
+        })
 
 
 @core_app.post("/api/admin/devices")

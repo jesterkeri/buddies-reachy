@@ -156,6 +156,11 @@ def _schema(conn: sqlite3.Connection) -> None:
           detail_json TEXT NOT NULL,
           created_at_ms INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS wallet_key_verifiers (
+          wallet TEXT PRIMARY KEY,
+          verifier BLOB NOT NULL,
+          created_at_ms INTEGER NOT NULL
+        );
         """
     )
 
@@ -200,6 +205,31 @@ def write_transaction(conn: sqlite3.Connection):
             log.warning("[auth] rollback failed; discarding connection: %s", rollback_error)
             _discard_local_conn(conn)
         raise
+
+
+def read_wallet_verifier(conn: sqlite3.Connection, wallet: str) -> bytes | None:
+    """#58 — return the stored 32-byte verifier for `wallet`, or None on
+    first unlock. Caller is responsible for constant-time compare via
+    `wallet_key.verifiers_match`."""
+    row = conn.execute(
+        "SELECT verifier FROM wallet_key_verifiers WHERE wallet=?",
+        (wallet.lower(),),
+    ).fetchone()
+    return bytes(row[0]) if row else None
+
+
+def write_wallet_verifier(conn: sqlite3.Connection, wallet: str,
+                           verifier: bytes, created_at_ms: int) -> None:
+    """#58 — insert-only. Existing rows are NEVER updated; a mismatch on
+    subsequent unlock is the caller's job to surface as 409, not a write
+    path. This keeps the verifier immutable per wallet and makes
+    forensics easier."""
+    with write_transaction(conn):
+        conn.execute(
+            "INSERT INTO wallet_key_verifiers(wallet,verifier,created_at_ms) "
+            "VALUES (?,?,?) ON CONFLICT(wallet) DO NOTHING",
+            (wallet.lower(), verifier, created_at_ms),
+        )
 
 
 def _meta(conn: sqlite3.Connection, key: str) -> str | None:
