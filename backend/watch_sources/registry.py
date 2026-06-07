@@ -1,0 +1,322 @@
+"""P2.3b — npm + PyPI registry adapter.
+
+Flags deprecated / yanked / majorly-behind deps against the user's tech
+profile. Writes into the same alerts envelope used by P2.3 (OSV) so the
+existing ALERTS tab UI surfaces these without UI changes.
+
+Synthetic advisory IDs use the `REGISTRY-<eco>-<dep>` shape so the row's
+osv_primary_id field stays unique against real CVE/GHSA ids. Severity:
+deprecated/yanked = critical, >=2 major behind = high, 1 major behind =
+medium, else no alert.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+import time
+from typing import Any
+
+import httpx
+
+import alerts
+import dep_identity
+import scan_status
+import tech_profile
+import watch_subscriptions
+from rate_limit import SlidingWindowLimiter
+
+NPM_BASE = "https://registry.npmjs.org"
+PYPI_BASE = "https://pypi.org/pypi"
+TIMEOUT_SECONDS = 15.0
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_QUERIES = 500
+SOURCE_ID_NPM = "npm-registry"
+SOURCE_ID_PYPI = "pypi-registry"
+
+# Self-protection limits. Neither registry documents a hard rate limit at
+# this query volume, but bounded fetch keeps us a polite client.
+_npm_limiter = SlidingWindowLimiter(120, 60)
+_pypi_limiter = SlidingWindowLimiter(120, 60)
+_scan_lock = threading.Lock()
+_active_users: set[str] = set()
+
+# semver-ish: leading "v" stripped, only major.minor.patch considered. We
+# treat PEP 440 versions the same way for the "majors-behind" check; epoch
+# / prerelease tags don't change the major number we compare against.
+_VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def _read_json(response: httpx.Response) -> Any:
+    response.raise_for_status()
+    body = response.content
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise ValueError("registry response exceeded 4 MB cap")
+    return response.json()
+
+
+def _parse_major(version: str | None) -> int | None:
+    if not version:
+        return None
+    match = _VERSION_RE.match(str(version).strip())
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def fetch_npm(client: httpx.Client, name: str) -> dict:
+    """Return {latest, deprecated, error}. Never raises; errors surface
+    via the error field so a single bad package can't fail the batch."""
+    if not _npm_limiter.acquire(time.monotonic() + TIMEOUT_SECONDS):
+        return {"error": "rate-limit"}
+    try:
+        # url-quote the package name; scoped packages (@scope/name) need
+        # the @ kept literal but the / must encode to %2F per npm spec.
+        encoded = name.replace("/", "%2F")
+        data = _read_json(client.get(f"{NPM_BASE}/{encoded}"))
+    except Exception as exc:
+        return {"error": str(exc)[:240]}
+    dist_tags = data.get("dist-tags") or {}
+    latest = str(dist_tags.get("latest") or "")
+    versions = data.get("versions") or {}
+    latest_meta = versions.get(latest) or {}
+    deprecated = latest_meta.get("deprecated")
+    return {
+        "latest": latest,
+        "deprecated": str(deprecated) if deprecated else "",
+    }
+
+
+def fetch_pypi(client: httpx.Client, name: str) -> dict:
+    """Return {latest, yanked, yanked_reason, error}. Never raises."""
+    if not _pypi_limiter.acquire(time.monotonic() + TIMEOUT_SECONDS):
+        return {"error": "rate-limit"}
+    try:
+        data = _read_json(client.get(f"{PYPI_BASE}/{name}/json"))
+    except Exception as exc:
+        return {"error": str(exc)[:240]}
+    info = data.get("info") or {}
+    latest = str(info.get("version") or "")
+    releases = data.get("releases") or {}
+    release_files = releases.get(latest) or []
+    yanked = bool(release_files) and all(
+        bool(f.get("yanked")) for f in release_files)
+    yanked_reason = ""
+    if yanked:
+        # Prefer an explicit reason if any file carries one; PEP 592 makes
+        # this per-file but the reasons typically match within a release.
+        for entry in release_files:
+            if entry.get("yanked_reason"):
+                yanked_reason = str(entry["yanked_reason"])[:240]
+                break
+    return {
+        "latest": latest,
+        "yanked": yanked,
+        "yanked_reason": yanked_reason,
+    }
+
+
+def _severity_for_outdated(eco: str, current: str, latest: str,
+                            deprecated: str, yanked: bool) -> tuple[str, str]:
+    """Return (severity, reason). 'unknown' severity = no alert."""
+    if deprecated:
+        return "critical", f"deprecated upstream: {deprecated[:160]}"
+    if yanked:
+        return "critical", "yanked from PyPI"
+    cur_major = _parse_major(current)
+    new_major = _parse_major(latest)
+    if cur_major is None or new_major is None:
+        return "unknown", ""
+    diff = new_major - cur_major
+    if diff >= 2:
+        return "high", f"{diff} major versions behind ({current} -> {latest})"
+    if diff == 1:
+        return "medium", f"1 major version behind ({current} -> {latest})"
+    return "unknown", ""
+
+
+def _fingerprint(ecosystem: str, name: str) -> str:
+    """Deterministic id-per-dep so a re-scan upserts the same row instead
+    of creating duplicates. Matches the canonical-identity contract the
+    OSV path uses."""
+    identity = dep_identity.canonical_identity(ecosystem, name)
+    raw = f"REGISTRY|{identity}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def _normalize_alert(query: dict, lookup: dict, fetched_at_ms: int,
+                     severity: str, reason: str) -> dict:
+    fingerprint = _fingerprint(query["ecosystem"], query["name"])
+    eco_upper = query["ecosystem"].upper()
+    synthetic_id = f"REGISTRY-{eco_upper}-{query['name']}".replace(" ", "_")
+    source_url = (
+        f"{NPM_BASE}/{query['name'].replace('/', '%2F')}"
+        if query["ecosystem"] == "npm"
+        else f"https://pypi.org/project/{query['name']}/"
+    )
+    return {
+        "id": fingerprint,
+        "fingerprint": fingerprint,
+        "osv_primary_id": synthetic_id,
+        "aliases": [],
+        "ecosystem": query["ecosystem"],
+        "dep_name": query["name"],
+        "status": "active",
+        "source_status": "available",
+        "severity": severity,
+        "detected_at_ms": fetched_at_ms,
+        "updated_at_ms": fetched_at_ms,
+        "acked": False,
+        "dismissed": False,
+        "affected_instances": [{
+            "version": query["version"],
+            "repo_full_names": query.get("repo_full_names") or [],
+            "last_seen_ms": fetched_at_ms,
+            "stale": False,
+            "severity_per_instance": severity,
+        }],
+        "source_url": source_url,
+        "raw_evidence": {
+            "advisory_summary": reason[:4096],
+            "latest_upstream": str(lookup.get("latest") or ""),
+            "deprecated": str(lookup.get("deprecated") or ""),
+            "yanked": bool(lookup.get("yanked")),
+            "yanked_reason": str(lookup.get("yanked_reason") or ""),
+        },
+        "evidence_revisions": [],
+        "merge_provenance": [{
+            "osv_primary_id": synthetic_id,
+            "first_seen_ms": fetched_at_ms,
+            "merged_at_ms": fetched_at_ms,
+        }],
+        "redirected_from": [],
+    }
+
+
+def scan_user(user_id: str) -> dict:
+    """Run a registry scan for one user. Honors the watch_subscriptions
+    opt-in / consent contract; returns early if not opted in.
+
+    NOT single-flight against itself across threads at the source-module
+    level — the caller (api.py) is responsible for that. We DO guard
+    against the same user_id running two registry scans concurrently in
+    one process via _active_users.
+    """
+    with _scan_lock:
+        if user_id in _active_users:
+            return {"status": "already_running"}
+        _active_users.add(user_id)
+    try:
+        sub = watch_subscriptions.read(user_id)
+        if (watch_subscriptions.is_denied(user_id)
+                or not sub.get("opted_in")):
+            return {"status": "opted_out"}
+        profile = tech_profile.read_profile(user_id)
+        all_queries = watch_subscriptions.profile_queries(profile)
+        private_opt_ins = set(sub.get("consented_private_deps") or [])
+        queries = [
+            q for q in all_queries
+            if q["ecosystem"] in ("npm", "pypi")
+            and (not q.get("likely_private")
+                 or q["identity"] in private_opt_ins)
+        ][:MAX_QUERIES]
+        if not queries:
+            return {"status": "completed", "alerts_added": 0,
+                    "alerts_total": 0, "queries": 0}
+        fetched_at = alerts.now_ms()
+        npm_ok = pypi_ok = True
+        new_rows: list[dict] = []
+        try:
+            with httpx.Client(timeout=TIMEOUT_SECONDS,
+                              follow_redirects=False) as client:
+                for query in queries:
+                    if query["ecosystem"] == "npm":
+                        lookup = fetch_npm(client, query["name"])
+                        if lookup.get("error"):
+                            npm_ok = False
+                            continue
+                    else:  # pypi
+                        lookup = fetch_pypi(client, query["name"])
+                        if lookup.get("error"):
+                            pypi_ok = False
+                            continue
+                    severity, reason = _severity_for_outdated(
+                        query["ecosystem"], query["version"],
+                        lookup.get("latest") or "",
+                        lookup.get("deprecated") or "",
+                        bool(lookup.get("yanked")))
+                    if severity == "unknown":
+                        continue
+                    new_rows.append(_normalize_alert(
+                        query, lookup, fetched_at, severity, reason))
+        finally:
+            scan_status.set_source(SOURCE_ID_NPM, available=npm_ok)
+            scan_status.set_source(SOURCE_ID_PYPI, available=pypi_ok)
+
+        # Commit: upsert by fingerprint, leave OSV / KEV rows untouched.
+        with tech_profile._profile_lock:
+            envelope, prev_root = alerts._read_with_meta(user_id)
+            if envelope.get("_read_error"):
+                return {"status": "failed",
+                        "error": envelope["_read_error"]}
+            prev_hash = alerts.semantic_hash(envelope)
+            prev_commit_id = envelope.get("commit_id") or ""
+            rows = {row["fingerprint"]: row
+                    for row in envelope.get("alerts") or []}
+            new_critical = 0
+            added_or_updated = 0
+            for candidate in new_rows:
+                fp = candidate["fingerprint"]
+                prior = rows.get(fp)
+                if prior:
+                    # Preserve user state; refresh evidence + severity.
+                    keep = {k: prior.get(k) for k in (
+                        "acked", "acked_at_ms", "dismissed",
+                        "dismissed_at_ms", "detected_at_ms")}
+                    merged = dict(candidate)
+                    merged.update({k: v for k, v in keep.items()
+                                   if v is not None})
+                    if (prior.get("severity") != candidate["severity"]
+                            or prior.get("raw_evidence")
+                            != candidate["raw_evidence"]):
+                        added_or_updated += 1
+                    rows[fp] = merged
+                else:
+                    rows[fp] = candidate
+                    added_or_updated += 1
+                    if candidate["severity"] == "critical":
+                        new_critical += 1
+            # Resolve rows whose dep is no longer flagged. Only touch
+            # rows that originated from this source (synthetic id prefix).
+            seen_fps = {row["fingerprint"] for row in new_rows}
+            for fp, row in list(rows.items()):
+                synthetic = str(row.get("osv_primary_id") or "")
+                if not synthetic.startswith("REGISTRY-"):
+                    continue
+                if fp not in seen_fps and row.get("status") == "active":
+                    row["status"] = "resolved"
+                    row["resolved_at_ms"] = fetched_at
+            envelope["alerts"] = [alerts._cap_alert(r)
+                                   for r in rows.values()]
+            commit = alerts.commit_locked(
+                user_id, envelope, f"registry-scan-{fetched_at}",
+                prev_root=prev_root, prev_hash=prev_hash,
+                prev_commit_id=prev_commit_id)
+        return {
+            "status": "completed",
+            "alerts_added": added_or_updated,
+            "alerts_total": len(envelope["alerts"]),
+            "queries": len(queries),
+            "new_critical": new_critical,
+            "commit": commit,
+        }
+    finally:
+        with _scan_lock:
+            _active_users.discard(user_id)
+
+
+def clear_for_tests() -> None:
+    with _scan_lock:
+        _active_users.clear()
