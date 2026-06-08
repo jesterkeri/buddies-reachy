@@ -907,7 +907,7 @@ async def send_message(sid: str, req: Request):
                 channel.publish(
                     "Chief", "Team",
                     f"Couldn't track \"{title}\" — you have "
-                    f"{task_store.MAX_TASKS_PER_ENTITY} tasks open already. "
+                    f"{task_store.MAX_TASKS_PER_ENTITY} tasks already. "
                     "Close one in the Tasks tab to make room.")
         except Exception as exc:
             print(f"[chief-auto-trigger] append_task failed: {exc}")

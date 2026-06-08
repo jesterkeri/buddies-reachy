@@ -113,7 +113,10 @@ def is_task_intent(content: str) -> tuple[bool, str]:
     # "TODO: do thing" + "Audit the wiring. Add this to my tasks." cases).
     # Joining before+after with a space (as v1 did) produced awkward
     # fragments like "Hey can you  idea about logging" with double spaces.
-    wrappers = " .,:;-—\n\t"
+    # Codex r1 NIT — include ?! so "track this?" / "...idea?" don't leave
+    # the trailing punctuation glued to the title (or worse, leave "?" as
+    # the entire title when the trigger was followed only by punctuation).
+    wrappers = " .,:;-—\n\t?!"
     after = content[match.end():].strip(wrappers)
     before = content[:match.start()].strip(wrappers)
     title = after or before

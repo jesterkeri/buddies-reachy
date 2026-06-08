@@ -116,6 +116,26 @@ def test_is_task_intent_mid_message_prefers_after():
     assert "  " not in title
 
 
+def test_is_task_intent_strips_trailing_question_mark():
+    """Codex r1 NIT — '?' must be in the wrapper strip set so 'track this?'
+    doesn't leave '?' as the entire title and mid-message triggers don't
+    glue the trailing '?' to the task."""
+    intent, title = triage.is_task_intent("track this?")
+    assert intent is True
+    assert title == ""
+
+    intent, title = triage.is_task_intent(
+        "Hey can you track this idea about better logging?")
+    assert intent is True
+    assert title == "idea about better logging"
+
+
+def test_is_task_intent_strips_trailing_exclamation():
+    intent, title = triage.is_task_intent("track this!")
+    assert intent is True
+    assert title == ""
+
+
 def test_is_task_intent_falls_back_to_before_when_after_empty():
     """Trigger at end of message ('Add this to my tasks.') has empty
     after; the title comes from before."""
