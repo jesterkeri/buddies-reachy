@@ -28,6 +28,14 @@ from agents.prompts import AGENT_NAMES
 
 _MENTION_RE = re.compile(r"@([\w][\w ]*[\w])(?=\s|$|[.,!?])")
 
+# Bundle 4 v1.1 — extracted from the api.py magic literal. The Step-3 LLM
+# fallback is only worth the round-trip when the message has enough
+# substance for a classifier to disambiguate. Tuned conservatively:
+# "@hawk?" (6 chars) is explicit; "how do i deploy?" (16 chars) is short
+# but trivial enough to default to Buddy; "what does the router look
+# like in mako" (37 chars) is the kind of thing the classifier helps on.
+MIN_FALLBACK_CONTENT_CHARS = 24
+
 # Bundle 4 — Chief task auto-trigger. Match common ways a user asks the
 # team to remember something. Word boundaries on either side so embedded
 # fragments ("attract this idea") don't false-positive.
@@ -99,11 +107,18 @@ def is_task_intent(content: str) -> tuple[bool, str]:
     match = _TASK_INTENT_RE.search(content)
     if not match:
         return False, ""
-    title = (content[:match.start()] + content[match.end():]).strip(
-        " .,:;-—\n\t")
-    # Common case: user wrote "Track this: <thing>" — the colon was eaten by
-    # the trigger; the remainder is the title. "track this" with nothing
-    # after returns an empty title, which the caller should treat as no-op.
+    # Bundle 4 v1.1 — for mid-message triggers ("Hey can you track this idea
+    # about logging?"), the text AFTER the trigger is almost always the
+    # actual task. Fall back to the text BEFORE if after is empty (the
+    # "TODO: do thing" + "Audit the wiring. Add this to my tasks." cases).
+    # Joining before+after with a space (as v1 did) produced awkward
+    # fragments like "Hey can you  idea about logging" with double spaces.
+    wrappers = " .,:;-—\n\t"
+    after = content[match.end():].strip(wrappers)
+    before = content[:match.start()].strip(wrappers)
+    title = after or before
+    # "track this" with nothing on either side returns an empty title,
+    # which the caller should treat as no-op.
     return True, title[:160]
 
 
@@ -125,24 +140,32 @@ def parse_fallback_choice(text: str,
                           agents: list[str] | None = None) -> str | None:
     """Parse the classifier's reply. Tolerate surrounding whitespace,
     backticks, quotes, and trailing punctuation. Return the canonical agent
-    name (matching AGENT_NAMES case) or None if no agent matched."""
+    name (matching AGENT_NAMES case) or None if no agent matched.
+
+    Bundle 4 v1.1 — STRICT first-non-empty-line policy. The system prompt
+    asks for the agent name on a line by itself. A chatty model that
+    prepends "Reasoning: ..." and only writes the name on line 2 has
+    ignored the format contract; accepting it would let a verbose reply
+    smuggle past whatever shape the prompt was meant to enforce. If the
+    first non-empty line doesn't unwrap to a known agent, return None and
+    let the caller fall back to Buddy.
+    """
     if not text:
         return None
     names = list(agents or AGENT_NAMES)
     name_by_lower = {n.lower(): n for n in names}
     wrappers = " `*\"'.,;:!?"
     for raw_line in text.splitlines():
+        cand = raw_line.strip()
+        if not cand:
+            continue
         # Strip wrappers + punctuation iteratively so nested markup like
         # `Hawk`. fully unwraps (one-pass .strip() would leave `Hawk`).
-        cand = raw_line.strip()
         while True:
             new = cand.strip(wrappers)
             if new == cand:
                 break
             cand = new
-        if not cand:
-            continue
-        match = name_by_lower.get(cand.lower())
-        if match:
-            return match
+        # First non-empty line is the only one we honor. Match or None.
+        return name_by_lower.get(cand.lower()) if cand else None
     return None

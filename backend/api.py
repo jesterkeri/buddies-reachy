@@ -680,7 +680,7 @@ async def send_message(sid: str, req: Request):
     # Buddy with no signal, ask Chief's model for a one-line classification.
     # Reach for the LLM only on substantive messages so trivial greetings
     # don't burn a call. Failure or non-matching output keeps Buddy.
-    if ambiguous and len(content.strip()) >= 24:
+    if ambiguous and len(content.strip()) >= triage.MIN_FALLBACK_CONTENT_CHARS:
         try:
             classifier_cfg = _model("Chief")
             choice_text, _ = await timed_chat(
@@ -891,11 +891,24 @@ async def send_message(sid: str, req: Request):
             "statusHistory": [],
         }
         try:
-            await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 task_store.append_task, session["userId"], task)
-            channel.publish(
-                "Chief", "Team",
-                f"Tracked: \"{title}\" (assigned to {assignee}).")
+            # Bundle 4 v1.1 — inspect the return. write_tasks normalizes via
+            # `raw_list[:MAX_TASKS_PER_ENTITY]`, so an append past the 256
+            # cap silently truncates from the tail (our new task). Publishing
+            # "Tracked: ..." in that case would lie to the user.
+            landed = any(t.get("id") == task["id"]
+                         for t in (result.get("tasks") or []))
+            if landed:
+                channel.publish(
+                    "Chief", "Team",
+                    f"Tracked: \"{title}\" (assigned to {assignee}).")
+            else:
+                channel.publish(
+                    "Chief", "Team",
+                    f"Couldn't track \"{title}\" — you have "
+                    f"{task_store.MAX_TASKS_PER_ENTITY} tasks open already. "
+                    "Close one in the Tasks tab to make room.")
         except Exception as exc:
             print(f"[chief-auto-trigger] append_task failed: {exc}")
 

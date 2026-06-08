@@ -105,6 +105,26 @@ def test_is_task_intent_trigger_only_returns_empty_title():
     assert title == ""
 
 
+def test_is_task_intent_mid_message_prefers_after():
+    """Bundle 4 v1.1 — for mid-message triggers, the text AFTER is the
+    task. v1 spliced before+after with a space and produced
+    'Hey can you  idea about logging' (double-space, no real task)."""
+    intent, title = triage.is_task_intent(
+        "Hey can you track this idea about better logging?")
+    assert intent is True
+    assert title.startswith("idea about better logging")
+    assert "  " not in title
+
+
+def test_is_task_intent_falls_back_to_before_when_after_empty():
+    """Trigger at end of message ('Add this to my tasks.') has empty
+    after; the title comes from before."""
+    intent, title = triage.is_task_intent(
+        "Bump GLM-5 max_tokens to 2000. Add this to my tasks.")
+    assert intent is True
+    assert title == "Bump GLM-5 max_tokens to 2000"
+
+
 def test_is_task_intent_handles_none():
     intent, title = triage.is_task_intent("")
     assert intent is False
@@ -141,9 +161,23 @@ def test_parse_fallback_choice_case_insensitive():
     assert triage.parse_fallback_choice("BUDDY") == "Buddy"
 
 
-def test_parse_fallback_choice_multiline_takes_first_match():
+def test_parse_fallback_choice_strict_first_line():
+    """Bundle 4 v1.1 — STRICT first-non-empty-line policy. A chatty
+    model that ignores the format contract and prepends prose gets
+    rejected; the caller falls back to Buddy."""
     text = "Reasoning: because XYZ\nHawk\nDone."
-    assert triage.parse_fallback_choice(text) == "Hawk"
+    assert triage.parse_fallback_choice(text) is None
+
+
+def test_parse_fallback_choice_first_line_with_wrappers():
+    """First line wrapped in markup still resolves."""
+    assert triage.parse_fallback_choice("`Hawk`\nDone.") == "Hawk"
+
+
+def test_parse_fallback_choice_skips_leading_blank_lines():
+    """Leading whitespace-only lines are skipped; the first
+    *content* line is the only one honored."""
+    assert triage.parse_fallback_choice("\n\n  \nHawk\nfollowing prose") == "Hawk"
 
 
 def test_parse_fallback_choice_returns_none_for_unknown():
