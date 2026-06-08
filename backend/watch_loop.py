@@ -19,10 +19,13 @@ import triggers
 import watch_checkpoint
 import watch_subscriptions
 from watch_sources import osv
+from watch_sources import registry as registry_source
+from watch_sources import kev as kev_source
 
 _STRIPED_LOCKS = [asyncio.Lock() for _ in range(64)]
 _in_flight_lock = asyncio.Lock()
 _in_flight_scans: set[str] = set()
+_in_flight_source_scans: set[tuple[str, str]] = set()
 _active_tasks: set[asyncio.Task] = set()
 # Codex r2 M5 — keyed by (user_id, fingerprint) so common advisories across
 # users can't contaminate one another's withdrawal-poll cursor. The
@@ -914,6 +917,69 @@ async def start_manual_scan(user_id: str, preview_token: str, resolve_model) -> 
     except Exception:
         async with _in_flight_lock:
             _in_flight_scans.discard(user_id)
+        raise
+
+
+_SOURCE_SCAN_FNS = {
+    "registry": registry_source.scan_user,
+    "kev": kev_source.scan_user,
+}
+
+
+async def _run_source_scan(source: str, user_id: str, scan_id: str) -> dict:
+    fn = _SOURCE_SCAN_FNS[source]
+    scan_status.update(scan_id, status="running", started=True)
+    try:
+        result = await asyncio.to_thread(fn, user_id)
+        if not isinstance(result, dict):
+            result = {"status": "completed"}
+        scan_status.update(scan_id, status=result.get("status") or "completed",
+                           summary=result, finished=True)
+        return result
+    except Exception as exc:
+        scan_status.update(scan_id, status="failed", error=str(exc),
+                           finished=True)
+        return {"status": "failed", "error": str(exc)[:500]}
+    finally:
+        async with _in_flight_lock:
+            _in_flight_source_scans.discard((source, user_id))
+
+
+async def start_manual_source_scan(user_id: str, source: str) -> dict:
+    """Mirror of start_manual_scan for the non-OSV sub-sources (registry
+    + KEV). These sources' scan_user functions are synchronous and self-
+    guard consent + opt-in, so we just need single-flight + scan_status
+    tracking + background dispatch. Returns the accepted envelope; the
+    caller polls /api/alerts/scan/{scan_id} for the result.
+    """
+    if source not in _SOURCE_SCAN_FNS:
+        raise ValueError(f"unknown source: {source!r}")
+    key = (source, user_id)
+    async with _in_flight_lock:
+        if key in _in_flight_source_scans:
+            raise ScanAlreadyRunning(
+                f"a {source} scan is already running for this user")
+        _in_flight_source_scans.add(key)
+    try:
+        scan_id = f"scan-{source}-{uuid.uuid4().hex[:16]}"
+        scan_status.create(scan_id, user_id)
+        try:
+            task = asyncio.create_task(
+                _run_source_scan(source, user_id, scan_id))
+        except Exception as task_exc:
+            try:
+                scan_status.update(scan_id, status="failed",
+                                   error="task creation failed",
+                                   finished=True)
+            except Exception:
+                pass
+            raise task_exc from None
+        _active_tasks.add(task)
+        task.add_done_callback(_active_tasks.discard)
+        return {"status": "accepted", "scan_id": scan_id}
+    except Exception:
+        async with _in_flight_lock:
+            _in_flight_source_scans.discard(key)
         raise
 
 

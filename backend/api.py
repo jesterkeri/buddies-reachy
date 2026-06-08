@@ -125,6 +125,8 @@ _BODY_CAPS = {
     ("POST", "/api/tech-profile/update"): 256 * 1024,
     ("POST", "/api/alerts/consent"): 64 * 1024,
     ("POST", "/api/alerts/scan"): 64 * 1024,
+    ("POST", "/api/alerts/scan/registry"): 64 * 1024,
+    ("POST", "/api/alerts/scan/kev"): 64 * 1024,
     ("POST", "/api/alerts/{alert_id}/ack"): 1024,
     ("POST", "/api/memory/recall"): 1024,
     ("POST", "/api/director/run"): 1024,
@@ -1279,6 +1281,33 @@ async def alerts_scan(req: Request):
         return JSONResponse(status_code=409, content={
             "error": str(exc), "code": "scan_running"})
     return JSONResponse(status_code=202, content=result)
+
+
+async def _alerts_scan_source(req: Request, source: str) -> JSONResponse:
+    if deny := _check_same_origin(req):
+        return JSONResponse(status_code=403, content={"error": deny})
+    body = await _alerts_json_body(req)
+    if isinstance(body, JSONResponse):
+        return body
+    user_id = str(body.get("user_id") or "").strip()
+    if invalid := _alerts_validate_user(user_id, req):
+        return invalid
+    try:
+        result = await watch_loop.start_manual_source_scan(user_id, source)
+    except watch_loop.ScanAlreadyRunning as exc:
+        return JSONResponse(status_code=409, content={
+            "error": str(exc), "code": "scan_running"})
+    return JSONResponse(status_code=202, content=result)
+
+
+@core_app.post("/api/alerts/scan/registry")
+async def alerts_scan_registry(req: Request):
+    return await _alerts_scan_source(req, "registry")
+
+
+@core_app.post("/api/alerts/scan/kev")
+async def alerts_scan_kev(req: Request):
+    return await _alerts_scan_source(req, "kev")
 
 
 @core_app.get("/api/alerts/scan/{scan_id}")

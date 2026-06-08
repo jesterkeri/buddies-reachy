@@ -38,3 +38,106 @@ def test_manual_scan_returns_202_then_status(monkeypatch):
     )
     assert status.status_code == 200
     assert status.json()["status"] == "completed"
+
+
+def _authed_client():
+    client = TestClient(api.core_app)
+    client.cookies.set(
+        auth.AUTH_COOKIE_NAME,
+        auth.mint_user_token(
+            "0x1111111111111111111111111111111111111111", "alice", api._auth_cfg()
+        ),
+    )
+    return client
+
+
+def test_manual_registry_scan_returns_202_then_status(monkeypatch):
+    scan_status.clear_for_tests()
+
+    def fake_scan(user_id):
+        return {"status": "completed", "alerts_added": 1, "new_critical": 0}
+
+    monkeypatch.setitem(
+        api.watch_loop._SOURCE_SCAN_FNS, "registry", fake_scan)
+    response = _authed_client().post(
+        "/api/alerts/scan/registry",
+        headers={"Origin": "http://localhost:5173", "X-Buddies-CSRF": "1"},
+        json={"user_id": "alice"},
+    )
+    assert response.status_code == 202
+    scan_id = response.json()["scan_id"]
+    assert scan_id.startswith("scan-registry-")
+    # The task runs in the background; poll until finished.
+    for _ in range(50):
+        status = scan_status.get(scan_id) or {}
+        if status.get("finished_at_ms"):
+            break
+        import time
+        time.sleep(0.02)
+    assert status["status"] == "completed"
+    assert status["summary"]["alerts_added"] == 1
+
+
+def test_manual_kev_scan_returns_202_then_status(monkeypatch):
+    scan_status.clear_for_tests()
+
+    def fake_scan(user_id):
+        return {"status": "completed", "matches": 3, "new_critical": 0}
+
+    monkeypatch.setitem(
+        api.watch_loop._SOURCE_SCAN_FNS, "kev", fake_scan)
+    response = _authed_client().post(
+        "/api/alerts/scan/kev",
+        headers={"Origin": "http://localhost:5173", "X-Buddies-CSRF": "1"},
+        json={"user_id": "alice"},
+    )
+    assert response.status_code == 202
+    scan_id = response.json()["scan_id"]
+    assert scan_id.startswith("scan-kev-")
+    for _ in range(50):
+        status = scan_status.get(scan_id) or {}
+        if status.get("finished_at_ms"):
+            break
+        import time
+        time.sleep(0.02)
+    assert status["status"] == "completed"
+    assert status["summary"]["matches"] == 3
+
+
+def test_manual_source_scan_rejects_unknown_source(monkeypatch):
+    # Exercises the same-origin + auth + body-validation chain on the
+    # registry path. An unknown source is caught upstream as a 404 because
+    # FastAPI only routes /registry and /kev — sanity-check that the
+    # /registry route requires user_id.
+    response = _authed_client().post(
+        "/api/alerts/scan/registry",
+        headers={"Origin": "http://localhost:5173", "X-Buddies-CSRF": "1"},
+        json={},
+    )
+    assert response.status_code == 400
+    assert "user_id required" in response.json()["error"]
+
+
+def test_manual_source_scan_single_flight():
+    # Watch-loop-level unit test for the single-flight lease. Doesn't go
+    # through the HTTP layer so we don't tangle with TestClient's per-
+    # call event-loop lifecycle.
+    import asyncio
+    scan_status.clear_for_tests()
+    api.watch_loop._in_flight_source_scans.clear()
+
+    async def run():
+        # Manually take the lease, then attempt to start.
+        api.watch_loop._in_flight_source_scans.add(("registry", "alice"))
+        try:
+            try:
+                await api.watch_loop.start_manual_source_scan(
+                    "alice", "registry")
+            except api.watch_loop.ScanAlreadyRunning:
+                return "rejected"
+            return "accepted"
+        finally:
+            api.watch_loop._in_flight_source_scans.discard(
+                ("registry", "alice"))
+
+    assert asyncio.run(run()) == "rejected"

@@ -495,6 +495,22 @@ export async function startAlertScan(previewToken: string): Promise<{ scan_id: s
   }));
 }
 
+export async function startRegistryScan(): Promise<{ scan_id: string }> {
+  return alertJson(await apiFetch('/api/alerts/scan/registry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: getUserEntityId() }),
+  }));
+}
+
+export async function startKevScan(): Promise<{ scan_id: string }> {
+  return alertJson(await apiFetch('/api/alerts/scan/kev', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: getUserEntityId() }),
+  }));
+}
+
 export async function getAlertScanStatus(scanId: string): Promise<AlertScanStatus> {
   return alertJson(await apiFetch(`/api/alerts/scan/${encodeURIComponent(scanId)}`));
 }
