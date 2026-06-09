@@ -1060,15 +1060,30 @@ async def tech_profile_update(req: Request):
         return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
     user_id = (body.get("user_id") or "").strip()
     snapshot = body.get("snapshot") or {}
+    observed_clear_epoch = int(body.get("observed_clear_epoch") or 0)
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
     _require_owner_entity(req, user_id)
     try:
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
-            None, lambda: tech_profile.update_from_repo(user_id, snapshot))
+            None,
+            lambda: tech_profile.update_from_repo(
+                user_id, snapshot, observed_clear_epoch),
+        )
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+    except tech_profile.SnapshotPreClear as e:
+        return JSONResponse(status_code=409, content={
+            "error": "snapshot observed pre-clear",
+            "code": "snapshot_pre_clear",
+            "current_clear_epoch": e.current_clear_epoch,
+        })
+    except tech_profile.CommitConflict:
+        return JSONResponse(status_code=409, content={
+            "error": "merge conflict after retries",
+            "code": "concurrent_writers",
+        })
     except (MemoryLocked, WrongKey):
         # Commit B Codex r2 MAJOR — registered exception handlers
         # map these to 412 / 409.
@@ -1115,7 +1130,11 @@ async def tech_profile_get(req: Request, user_id: str = ""):
     loop = asyncio.get_running_loop()
     profile = await loop.run_in_executor(
         None, lambda: tech_profile.read_profile(user_id))
-    return {"summary": tech_profile.affinity_summary(profile)}
+    clear_epoch = int((profile or {}).get("clear_epoch") or 0)
+    return {
+        "summary": tech_profile.affinity_summary(profile),
+        "clear_epoch": clear_epoch,
+    }
 
 
 @core_app.delete("/api/tech-profile")
@@ -1140,6 +1159,13 @@ async def tech_profile_clear(req: Request, user_id: str = ""):
         dev_news.clear_dev_news_cache(user_id)
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+    except tech_profile.CommitConflict:
+        return JSONResponse(status_code=409, content={
+            "error": "clear conflict after retries",
+            "code": "concurrent_writers",
+        })
+    except (MemoryLocked, WrongKey):
+        raise
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
     return result

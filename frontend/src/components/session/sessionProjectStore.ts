@@ -822,22 +822,88 @@ export function disconnectRepo(): void {
   syncToBackend();
 }
 
-// ── P2.4 — push detected stack snapshot to backend (PAT stays browser-side) ──
+// ── P2.4 v2 — push detected stack snapshot to backend (PAT stays browser-side) ──
+//
+// The clear_epoch contract: the server is the authority. Before pushing a
+// snapshot, the browser MUST fetch the current epoch so the server can detect
+// "snapshot built before a clear we know about" and reject it with 409
+// snapshot_pre_clear. Cached snapshots are NOT reused across epoch fetches —
+// detectStack is always re-run AFTER the epoch fetch so the observation
+// belongs to the post-fetch epoch window.
+
+let techProfileClearEpoch = 0;
+
+async function fetchTechProfileEpoch(): Promise<number> {
+  try {
+    const uid = encodeURIComponent(getUserEntityId());
+    const r = await apiFetch(`/api/tech-profile?user_id=${uid}`);
+    if (r.ok) {
+      const body = await r.json();
+      if (typeof body.clear_epoch === 'number') {
+        techProfileClearEpoch = Math.max(techProfileClearEpoch, body.clear_epoch);
+      }
+    }
+  } catch {
+    // Fall through to the cached value; server is the authority on retry.
+  }
+  return techProfileClearEpoch;
+}
+
+function persistTechProfileEpoch(epoch: number): void {
+  if (typeof epoch === 'number' && epoch >= techProfileClearEpoch) {
+    techProfileClearEpoch = epoch;
+  }
+}
 
 async function updateTechProfile(repoFullName: string, primaryLanguage: string): Promise<void> {
   try {
+    const epoch = await fetchTechProfileEpoch();
     const snapshot = await detectStack(repoFullName, primaryLanguage);
-    await apiFetch('/api/tech-profile/update', {
+    const r = await apiFetch('/api/tech-profile/update', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         user_id: getUserEntityId(),
         snapshot,
+        observed_clear_epoch: epoch,
       }),
     });
+    if (r.ok) {
+      const body = await r.json();
+      if (typeof body.clear_epoch === 'number') {
+        persistTechProfileEpoch(body.clear_epoch);
+      }
+      return;
+    }
+    if (r.status === 409) {
+      const body = await r.json().catch(() => ({} as any));
+      if (body.code === 'snapshot_pre_clear') {
+        // Server cleared between our epoch fetch and POST. Refetch the
+        // epoch + re-run detectStack (NOT a stale retry) so the new
+        // snapshot is genuinely post-clear.
+        persistTechProfileEpoch(body.current_clear_epoch);
+        const freshSnapshot = await detectStack(repoFullName, primaryLanguage);
+        const r2 = await apiFetch('/api/tech-profile/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            user_id: getUserEntityId(),
+            snapshot: freshSnapshot,
+            observed_clear_epoch: body.current_clear_epoch,
+          }),
+        });
+        if (r2.ok) {
+          const body2 = await r2.json().catch(() => ({} as any));
+          if (typeof body2.clear_epoch === 'number') {
+            persistTechProfileEpoch(body2.clear_epoch);
+          }
+        }
+      }
+      // 'concurrent_writers' or unknown 409: best-effort drop. The next
+      // connect / manual refresh retries.
+    }
   } catch {
     // Best-effort: a failed scan or POST never blocks the connect flow.
-    // The next connect or future refresh will retry.
   }
 }
 

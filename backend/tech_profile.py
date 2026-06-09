@@ -34,7 +34,7 @@ import wallet_key
 import storage_client
 from memory import _validate_id
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _DECAY_WINDOW_MS = 180 * 86_400_000
 
@@ -46,6 +46,32 @@ _MAX_SOURCES_PER_DEP = 25
 _MAX_SOURCES_PER_SERVICE = 25
 _MAX_DEPS_PER_SNAPSHOT = 400
 _MAX_SERVICES_PER_SNAPSHOT = 40
+_MAX_REPOS_SEEN = 200
+_MAX_TOMBSTONES = 1000
+
+# P2.4 v2 — CAS retry bound. Snapshot writes are seconds apart per device
+# under realistic use, so 5 absorbs once-in-many-writes collisions; on exhaust
+# the caller surfaces 409 concurrent_writers.
+_MAX_CAS_ATTEMPTS = 5
+
+
+class SnapshotPreClear(Exception):
+    """The browser's observed_clear_epoch is older than the server's. The
+    snapshot was built before a clear we know about; reject so a stale tab
+    can't resurrect cleared data."""
+
+    def __init__(self, current_clear_epoch: int):
+        super().__init__(
+            f"snapshot observed pre-clear (current epoch {current_clear_epoch})"
+        )
+        self.current_clear_epoch = current_clear_epoch
+
+
+class CommitConflict(Exception):
+    """CAS retry exhausted. Another writer keeps moving the pointer between
+    our reads and writes; caller should surface a 409 to the client."""
+
+    pass
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9@/_.+\-]{1,160}$")
 _SERVICE_RE = re.compile(r"^[a-z0-9_\-]{1,64}$")
@@ -110,15 +136,24 @@ def _empty_profile(user_id: str) -> dict:
         "schema_version": SCHEMA_VERSION,
         "user_id": user_id,
         "updated_at": 0,
+        "clear_epoch": 0,
         "repos_seen": [],
         "deps": {},
         "services": {},
         "languages": {},
+        "_profile_cleared_at": None,
+        "tombstones": {},
     }
 
 
 def _normalize_profile_schema(data, user_id: str) -> dict | None:
-    """Validate the persisted envelope and safely upgrade the prior v1 shape."""
+    """Validate the persisted envelope and safely upgrade prior shapes
+    (v1 → v2 → v3). Returns the v3-shape profile or None if the envelope
+    is corrupt.
+
+    Migration is in-memory only — _write_profile commits the migrated
+    shape inside the CAS retry loop. read_profile does NOT write back.
+    """
     if (not isinstance(data, dict)
             or data.get("user_id") != user_id
             or not isinstance(data.get("repos_seen"), list)
@@ -144,11 +179,9 @@ def _normalize_profile_schema(data, user_id: str) -> dict | None:
         version = int(data.get("schema_version") or 0)
     except (TypeError, ValueError):
         return None
+
     if version == 1:
-        # v1 stored service evidence only at entry level, without enough
-        # provenance to know which surviving repo supplied it. Preserve the
-        # profile but downgrade legacy service claims until a reconnect
-        # repopulates per-source evidence.
+        # v1 → v2: rebuild service-evidence provenance.
         for entry in data["services"].values():
             if not isinstance(entry, dict):
                 return None
@@ -156,9 +189,41 @@ def _normalize_profile_schema(data, user_id: str) -> dict | None:
                 if isinstance(source, dict):
                     source["detected_via"] = ""
                     source["evidence"] = _EVIDENCE_DEP
-        data["schema_version"] = SCHEMA_VERSION
-    elif version != SCHEMA_VERSION:
+        version = 2
+
+    if version == 2:
+        # v2 → v3: add clear_epoch, _profile_cleared_at, tombstones, and
+        # upgrade the version list from ["v"] to [{version, last_seen}].
+        # Legacy entries get last_seen = updated_at + index so original
+        # observation order is preserved as a tie-break under deterministic
+        # caps (newer-in-list = higher last_seen).
+        legacy_ts = int(data.get("updated_at") or 0)
+        for entry in data["deps"].values():
+            new_versions = []
+            for i, v in enumerate(entry.get("versions") or []):
+                if isinstance(v, str):
+                    new_versions.append({"version": v, "last_seen": legacy_ts + i})
+                elif isinstance(v, dict) and "version" in v:
+                    new_versions.append({
+                        "version": v["version"],
+                        "last_seen": int(v.get("last_seen") or 0),
+                    })
+            entry["versions"] = new_versions
+        data.setdefault("clear_epoch", 0)
+        data.setdefault("_profile_cleared_at", None)
+        data.setdefault("tombstones", {})
+        version = 3
+
+    if version != SCHEMA_VERSION:
         return None
+    data["schema_version"] = SCHEMA_VERSION
+
+    # Final v3 invariants — versions are now records, not strings.
+    for entry in data["deps"].values():
+        for v in entry.get("versions") or []:
+            if not isinstance(v, dict) or "version" not in v:
+                return None
+
     for entry in data["services"].values():
         _refresh_service_evidence(entry)
     return data
@@ -188,41 +253,100 @@ def _decrypt_profile(user_id: str, root_hash: str) -> dict | None:
     return _normalize_profile_schema(data, user_id)
 
 
-def read_profile(user_id: str) -> dict | None:
-    """Return the newest profile, or None when it is unavailable or invalid."""
+def read_profile_with_root_hash(user_id: str) -> tuple[dict | None, str | None]:
+    """P2.4 v2 — return (profile, root_hash) using the explicit pointer
+    layer. Does NOT write back the migrated v3 shape (the caller's CAS
+    commit handles that). Returns (None, None) when no profile exists.
+
+    Storage / pointer-corruption errors propagate.
+    """
     _validate_id(user_id, kind="user_id")
+    root_hash = storage_client.get_current(_logical_key(user_id))
+    if root_hash is None:
+        return None, None
+    profile = _decrypt_profile(user_id, root_hash)
+    return profile, root_hash
+
+
+def read_profile(user_id: str) -> dict | None:
+    """Return the newest profile, or None when it is unavailable or invalid.
+
+    P2.4 v2 — backed by the pointer layer so timestamp-sort ambiguity is
+    gone. Migration to v3 happens in memory; persistence of the migrated
+    shape is the next update/clear's responsibility.
+    """
     try:
-        matches = _matching_items(user_id)
+        profile, _ = read_profile_with_root_hash(user_id)
     except storage_client.StorageError:
         return None
-    # v1's sidecar is the local-FS implementation, whose metadata timestamp
-    # follows write order. A distributed ordering mechanism belongs in #63.
-    matches.sort(key=lambda item: int(item.get("ts") or 0), reverse=True)
-    if not matches:
-        return None
-    root_hash = matches[0].get("root_hash")
-    return _decrypt_profile(user_id, root_hash) if root_hash else None
+    return profile
 
 
-def _write_profile(user_id: str, profile: dict) -> str:
+def _encrypted_profile_bytes(user_id: str, profile: dict) -> bytes:
     profile["updated_at"] = _now_ms()
     profile["schema_version"] = SCHEMA_VERSION
     plaintext = json.dumps(profile, separators=(",", ":")).encode("utf-8")
-    ciphertext = _encrypt(plaintext, key=wallet_key.get(user_id),
-                           aad=_aad_profile(user_id))
-    return storage_client.put(
-        ciphertext,
-        logical_key=_logical_key(user_id),
-        content_type="application/octet-stream",
-    )
+    return _encrypt(plaintext, key=wallet_key.get(user_id),
+                    aad=_aad_profile(user_id))
+
+
+def _write_profile(user_id: str, profile: dict) -> str:
+    """Non-CAS write — used by tests and the legacy code path that doesn't
+    need the pointer ceremony. Production update_from_repo / clear_profile
+    go through _cas_commit_profile + writePointer via cas_put. This shim
+    also updates the pointer so subsequent read_profile_with_root_hash sees
+    the seeded value."""
+    ciphertext = _encrypted_profile_bytes(user_id, profile)
+    candidate = storage_client.compute_root_hash(ciphertext)
+    # Best-effort: use cas_put with expected=current so tests that seed by
+    # calling _write_profile twice keep working without manual orchestration.
+    try:
+        current = storage_client.get_current(_logical_key(user_id))
+    except storage_client.StorageError:
+        current = None
+    try:
+        return storage_client.cas_put(
+            _logical_key(user_id), ciphertext,
+            expected_root_hash=current,
+            content_type="application/octet-stream",
+        )
+    except storage_client.StorageError:
+        # Fall back to a plain put for non-sidecar test stubs that don't
+        # implement cas_put. The seeded blob is still readable via the
+        # storage interface even if the pointer isn't updated.
+        return storage_client.put(
+            ciphertext,
+            logical_key=_logical_key(user_id),
+            content_type="application/octet-stream",
+        )
+
+
+def _cas_commit_profile(user_id: str, profile: dict,
+                         expected_root_hash: str | None) -> str:
+    """Encrypt + cas_put. Returns the new root_hash. Raises StaleVersion
+    when the pointer has moved since the caller's read. AmbiguousCommitError
+    on a 500 ambiguous_commit — caller must re-read to disambiguate."""
+    ciphertext = _encrypted_profile_bytes(user_id, profile)
+    candidate = storage_client.compute_root_hash(ciphertext)
+    try:
+        return storage_client.cas_put(
+            _logical_key(user_id), ciphertext,
+            expected_root_hash=expected_root_hash,
+            content_type="application/octet-stream",
+        )
+    except storage_client.AmbiguousCommitError as exc:
+        # Re-stamp the candidate from the bytes WE sent so the caller's
+        # three-way resolution compares the right value.
+        raise storage_client.AmbiguousCommitError(candidate, exc.detail) from exc
 
 
 def clear_profile(user_id: str) -> dict:
-    """Best-effort delete every listed profile version and the local audit.
+    """P2.4 v2 — write a CAS-transactional tombstone envelope with a bumped
+    clear_epoch, THEN best-effort delete prior root hashes. The tombstone
+    envelope is the source of truth; orphaned blobs left by a crash between
+    commit and delete are dead-but-undeleted and don't affect correctness.
 
-    Content-addressed storage may retain immutable data, and an unavailable
-    sidecar prevents remote deletion. The response reports partial clearing
-    honestly; v1 has no tombstone that can hide a surviving remote version.
+    Raises CommitConflict on CAS exhaustion (caller maps to 409).
     """
     _validate_id(user_id, kind="user_id")
     deleted_versions = 0
@@ -230,19 +354,55 @@ def clear_profile(user_id: str) -> dict:
     storage_error = ""
 
     with _profile_lock:
-        try:
-            matches = _matching_items(user_id)
-        except storage_client.StorageError as exc:
-            matches = []
-            failed_versions = 1
-            storage_error = str(exc)[:200]
-
-        for item in matches:
-            root_hash = item.get("root_hash")
-            if not root_hash:
-                continue
+        committed_root_hash: str | None = None
+        prior_versions: list[dict] = []
+        for attempt in range(_MAX_CAS_ATTEMPTS):
             try:
-                storage_client.delete(root_hash)
+                profile, prev_root_hash = read_profile_with_root_hash(user_id)
+            except storage_client.StorageError as exc:
+                storage_error = str(exc)[:200]
+                failed_versions = 1
+                break
+            if profile is None:
+                cleared = _empty_profile(user_id)
+                cleared["clear_epoch"] = 1
+            else:
+                cleared = _empty_profile(user_id)
+                cleared["clear_epoch"] = (
+                    int(profile.get("clear_epoch") or 0) + 1
+                )
+            cleared["_profile_cleared_at"] = _now_ms()
+            try:
+                committed_root_hash = _cas_commit_profile(
+                    user_id, cleared, expected_root_hash=prev_root_hash)
+                break
+            except storage_client.StaleVersion:
+                continue
+            except storage_client.AmbiguousCommitError as exc:
+                post = storage_client.get_current(_logical_key(user_id))
+                if post == exc.candidate_root_hash:
+                    committed_root_hash = exc.candidate_root_hash
+                    break
+                continue
+        else:
+            raise CommitConflict("clear_profile CAS exhausted")
+
+        # Best-effort delete OLD root hashes AFTER the tombstone commits.
+        # We can't fully enumerate ancestors without the legacy list, so we
+        # scan via list_prefix and skip the one we just committed.
+        try:
+            for item in _matching_items(user_id):
+                rh = item.get("root_hash")
+                if not rh or rh == committed_root_hash:
+                    continue
+                prior_versions.append(item)
+        except storage_client.StorageError as exc:
+            if not storage_error:
+                storage_error = str(exc)[:200]
+
+        for item in prior_versions:
+            try:
+                storage_client.delete(item["root_hash"])
                 deleted_versions += 1
             except Exception as exc:
                 failed_versions += 1
@@ -265,6 +425,7 @@ def clear_profile(user_id: str) -> dict:
         "deleted_versions": deleted_versions,
         "failed_versions": failed_versions,
         "audit_wiped": audit_wiped,
+        "clear_epoch": cleared["clear_epoch"],
     }
     if storage_error:
         result["storage_error"] = storage_error
@@ -376,34 +537,89 @@ def _evict_lowest_recency(bucket: dict, *, except_key: str | None = None) -> Non
     del bucket[oldest]
 
 
-def update_from_repo(user_id: str, snapshot: dict) -> dict:
-    """Merge a connected-repo stack snapshot into the user's persistent profile.
+def _cap_sources(sources: list[dict], cap: int) -> list[dict]:
+    """Deterministic source cap. Sort by (last_seen desc, repo asc) and trim."""
+    sources.sort(key=lambda s: (-int(s.get("last_seen") or 0), s.get("repo", "")))
+    return sources[:cap]
 
-    snapshot shape (browser-built, see stackDetect.ts):
-        {
-          repoFullName: "owner/name",
-          primaryLanguage: "TypeScript",      // GitHub's `language` field
-          deps: [{ecosystem, name, version}], // ecosystem in {"npm","pypi","crates","gomod"}
-          services: [{name, detectedVia}],    // e.g. {name: "vercel", detectedVia: "vercel.json"}
-          scannedAt: epoch_ms,                // ignored — server stamps its own ts
-        }
 
-    Codex r1 fixes:
-      M1 — eviction only when len(bucket) > cap AND we just added a new key
-      M2 — slug-check + dedupe inputs before merging
-      M3 — cap per-dep sources, cap languages, prune sources of evicted repos
-      M4 — serialize the whole read-modify-write under a per-user threading.Lock
-    """
-    _validate_id(user_id, kind="user_id")
-    _validate_snapshot(snapshot)
+def _cap_versions(versions: list[dict], cap: int) -> list[dict]:
+    """Deterministic version cap. Sort by (last_seen desc, version asc) and trim."""
+    versions.sort(
+        key=lambda v: (-int(v.get("last_seen") or 0), v.get("version", "")),
+    )
+    return versions[:cap]
+
+
+def _cap_bucket(bucket: dict, cap: int) -> dict:
+    """Deterministic top-level bucket cap. Order entries by
+    (max(source.last_seen) desc, key asc), trim."""
+    def max_recency(entry: dict) -> int:
+        return max(
+            (int(s.get("last_seen") or 0) for s in entry.get("sources") or []),
+            default=0,
+        )
+    items = sorted(bucket.items(), key=lambda kv: (-max_recency(kv[1]), kv[0]))
+    return dict(items[:cap])
+
+
+def _tombstone_for(profile: dict, bucket: str, key: str) -> dict:
+    """Walk into tombstones[bucket][key], creating empty dicts as needed.
+    The returned dict has the shape {all: ts|None, by_repo: {repo: ts}}."""
+    tomb = profile.setdefault("tombstones", {})
+    bucket_tomb = tomb.setdefault(bucket, {})
+    entry = bucket_tomb.setdefault(key, {})
+    entry.setdefault("all", None)
+    entry.setdefault("by_repo", {})
+    return entry
+
+
+def _source_blocked_by_tombstone(profile: dict, bucket: str, key: str,
+                                  repo: str, last_seen: int) -> bool:
+    """Return True if this incoming source observation must be dropped on
+    account of a tombstone. The three-tier check (profile-wide / whole-key /
+    per-(key, repo)) drops only when last_seen < tombstone."""
+    cleared = profile.get("_profile_cleared_at")
+    if cleared is not None and last_seen < int(cleared):
+        return True
+    tomb = profile.get("tombstones", {}).get(bucket, {}).get(key) or {}
+    all_ts = tomb.get("all")
+    if all_ts is not None and last_seen < int(all_ts):
+        return True
+    by_repo = (tomb.get("by_repo") or {}).get(repo)
+    if by_repo is not None and last_seen < int(by_repo):
+        return True
+    return False
+
+
+def _clear_tombstone_after_resurrection(profile: dict, bucket: str, key: str,
+                                         repo: str, last_seen: int) -> None:
+    """The user is observing this (key, repo) AFTER any tombstone we hold.
+    Remove the matching tombstone tier(s) so future observations aren't
+    re-suppressed."""
+    tomb = profile.get("tombstones", {}).get(bucket, {}).get(key)
+    if not tomb:
+        return
+    by_repo = tomb.get("by_repo") or {}
+    repo_ts = by_repo.get(repo)
+    if repo_ts is not None and last_seen >= int(repo_ts):
+        by_repo.pop(repo, None)
+    all_ts = tomb.get("all")
+    if all_ts is not None and last_seen >= int(all_ts):
+        tomb["all"] = None
+    # Garbage-collect empty tombstone records.
+    if not tomb.get("by_repo") and tomb.get("all") is None:
+        profile["tombstones"][bucket].pop(key, None)
+        if not profile["tombstones"][bucket]:
+            profile["tombstones"].pop(bucket, None)
+
+
+def _normalize_inputs(snapshot: dict) -> tuple[list, list, str, str]:
+    """Extract validated (deps, services, language, repo) from the raw snapshot."""
     repo = _normalize_repo(snapshot)
-    ts = _now_ms()
-
-    # Codex M2 — dedupe + slug-check the input ONCE up-front. After this we
-    # walk a clean list, not a hostile one.
     deps_in_raw = snapshot.get("deps") or []
     seen_dep_keys: set[str] = set()
-    deps_in: list[tuple[str, str, str]] = []   # (ecosystem, name, version)
+    deps_in: list[tuple[str, str, str]] = []
     for d in deps_in_raw:
         if not isinstance(d, dict):
             continue
@@ -422,7 +638,7 @@ def update_from_repo(user_id: str, snapshot: dict) -> dict:
 
     svcs_in_raw = snapshot.get("services") or []
     seen_svc_names: set[str] = set()
-    svcs_in: list[tuple[str, str, str]] = []    # (name, detected_via, evidence)
+    svcs_in: list[tuple[str, str, str]] = []
     for s in svcs_in_raw:
         if not isinstance(s, dict):
             continue
@@ -432,45 +648,49 @@ def update_from_repo(user_id: str, snapshot: dict) -> dict:
         if name in seen_svc_names:
             continue
         seen_svc_names.add(name)
-        detected_via = _safe_str(s.get("detectedVia") or s.get("detected_via"),
-                                 max_len=128)
-        # Codex r2 — strict evidence determination. Server NEVER trusts the
-        # caller's `evidence` claim. Only `detectedVia` strings in our closed
-        # allowlist count as `config` (strong). Everything else — including
-        # unknown strings, npm:/pypi: prefixes, empty values — is `dep` (weak).
-        evidence = _EVIDENCE_CONFIG if detected_via in _CONFIG_VIA_ALLOWLIST else _EVIDENCE_DEP
+        detected_via = _safe_str(
+            s.get("detectedVia") or s.get("detected_via"), max_len=128,
+        )
+        evidence = (
+            _EVIDENCE_CONFIG if detected_via in _CONFIG_VIA_ALLOWLIST
+            else _EVIDENCE_DEP
+        )
         svcs_in.append((name, detected_via, evidence))
 
     lang_raw = _safe_str(snapshot.get("primaryLanguage"), max_len=64)
-    # Codex P2.2 r1 MAJOR — reject malformed language strings before storage.
-    # Empty string is fine (the snapshot just has no language info).
     lang = lang_raw if (not lang_raw or _LANG_RE.fullmatch(lang_raw)) else ""
+    return deps_in, svcs_in, lang, repo
 
+
+def _apply_snapshot(profile: dict, snapshot: dict, ts: int) -> tuple[dict, dict]:
+    """P2.4 v2 — pure-function merge. Returns (merged_profile, stats).
+    NO IO, NO locks, no IO side effects. Tombstone-aware: drops incoming
+    sources that fall before a clear horizon and resurrects (clears
+    tombstones) when an observation post-dates a forget. Caps are applied
+    deterministically (sort by recency desc + stable tie-break, then trim).
+    """
+    deps_in, svcs_in, lang, repo = _normalize_inputs(snapshot)
     accepted_deps = 0
     accepted_svcs = 0
+    tombstones_applied = 0
 
-    # Two local updates racing through this process would otherwise both read
-    # the same profile and one would clobber the other. Cross-device merging
-    # remains explicitly out of scope for v1 (#63).
-    with _profile_lock:
-        profile = read_profile(user_id) or _empty_profile(user_id)
+    # repos_seen — capacity eviction only; explicit forget happens via a
+    # separate code path that bumps clear_epoch.
+    repos_seen = list(profile.get("repos_seen") or [])
+    if repo and repo not in repos_seen:
+        repos_seen.append(repo)
+    while len(repos_seen) > _MAX_REPOS_SEEN:
+        evicted = repos_seen.pop(0)
+        _prune_evicted_repo(profile, evicted)
+    profile["repos_seen"] = repos_seen
 
-        # repos_seen — bounded ring. When we evict an older repo (Codex M3),
-        # also prune its provenance from every deps/services/languages entry
-        # so a "dropped" repo can't keep dominating recency calculations.
-        repos_seen = list(profile.get("repos_seen") or [])
-        if repo and repo not in repos_seen:
-            repos_seen.append(repo)
-        # Cap at 200, drop oldest. Anything dropped here is purged everywhere.
-        while len(repos_seen) > 200:
-            evicted = repos_seen.pop(0)
-            _prune_evicted_repo(profile, evicted)
-        profile["repos_seen"] = repos_seen
-
-        # Languages — Codex M3: cap at _MAX_LANGUAGES, evict by recency. Cap
-        # sources per language to bound growth across many repos.
-        if lang:
-            langs = profile.setdefault("languages", {})
+    # Languages
+    if lang:
+        langs = profile.setdefault("languages", {})
+        if _source_blocked_by_tombstone(profile, "languages", lang, repo, ts):
+            tombstones_applied += 1
+        else:
+            _clear_tombstone_after_resurrection(profile, "languages", lang, repo, ts)
             new_lang_key = lang not in langs
             entry = langs.setdefault(lang, {"sources": []})
             sources = entry.setdefault("sources", [])
@@ -479,101 +699,161 @@ def update_from_repo(user_id: str, snapshot: dict) -> dict:
                 src["last_seen"] = ts
             else:
                 sources.append({"repo": repo, "first_seen": ts, "last_seen": ts})
-                # Sources cap: drop oldest-last_seen
-                if len(sources) > _MAX_SOURCES_PER_DEP:
-                    sources.sort(key=lambda s: int(s.get("last_seen") or 0), reverse=True)
-                    entry["sources"] = sources[:_MAX_SOURCES_PER_DEP]
-            # Cap languages dict
+            entry["sources"] = _cap_sources(sources, _MAX_SOURCES_PER_DEP)
             if new_lang_key and len(langs) > _MAX_LANGUAGES:
-                _evict_lowest_recency(langs, except_key=lang)
+                profile["languages"] = _cap_bucket(langs, _MAX_LANGUAGES)
 
-        # Deps — Codex M1: eviction only when we ADDED a new key AND cap is now
-        # breached. The previous bug ran eviction on every iteration of an
-        # already-full profile, even when the dep already existed.
-        deps_out = profile.setdefault("deps", {})
-        for ecosystem, name, version in deps_in:
-            key = f"{ecosystem}:{name}"
-            is_new_key = key not in deps_out
-            entry = deps_out.get(key) or {
-                "ecosystem": ecosystem, "name": name,
-                "versions": [], "sources": [],
-            }
-            # Versions — bounded ring; newest survives if capped.
-            if version and version not in entry["versions"]:
-                entry["versions"].append(version)
-                if len(entry["versions"]) > _MAX_VERSIONS_PER_DEP:
-                    entry["versions"] = entry["versions"][-_MAX_VERSIONS_PER_DEP:]
-            # Source provenance.
-            sources = entry["sources"]
-            src = next((s for s in sources if s.get("repo") == repo), None)
-            if src:
-                src["last_seen"] = ts
-                if version:
-                    src["version"] = version
-            else:
-                sources.append({
-                    "repo": repo, "version": version,
-                    "first_seen": ts, "last_seen": ts,
-                })
-                # Codex M3 — cap sources per dep.
-                if len(sources) > _MAX_SOURCES_PER_DEP:
-                    sources.sort(key=lambda s: int(s.get("last_seen") or 0), reverse=True)
-                    entry["sources"] = sources[:_MAX_SOURCES_PER_DEP]
-            deps_out[key] = entry
-            accepted_deps += 1
-            # Codex M1 — only consider eviction when we just added a NEW key
-            # and we're over cap. Bumping an existing dep can never evict
-            # unrelated entries.
-            if is_new_key and len(deps_out) > _MAX_DEPS:
-                _evict_lowest_recency(deps_out, except_key=key)
-
-        # Services — same shape as deps. Now carries evidence strength.
-        svcs_out = profile.setdefault("services", {})
-        for name, detected_via, evidence in svcs_in:
-            is_new_key = name not in svcs_out
-            entry = svcs_out.get(name) or {"name": name, "sources": []}
-            sources = entry["sources"]
-            src = next((src for src in sources if src.get("repo") == repo), None)
-            if src:
-                src["last_seen"] = ts
-                src["detected_via"] = detected_via
-                src["evidence"] = evidence
-            else:
-                sources.append({
-                    "repo": repo,
-                    "first_seen": ts,
-                    "last_seen": ts,
-                    "detected_via": detected_via,
-                    "evidence": evidence,
-                })
-                if len(sources) > _MAX_SOURCES_PER_SERVICE:
-                    sources.sort(key=lambda s: int(s.get("last_seen") or 0), reverse=True)
-                    entry["sources"] = sources[:_MAX_SOURCES_PER_SERVICE]
-            _refresh_service_evidence(entry)
-            svcs_out[name] = entry
-            accepted_svcs += 1
-            if is_new_key and len(svcs_out) > _MAX_SERVICES:
-                _evict_lowest_recency(svcs_out, except_key=name)
-
-        root_hash = _write_profile(user_id, profile)
-        _append_index(user_id, {
-            "ts": ts, "kind": "TECH_PROFILE_UPDATED",
-            "user_id": user_id, "repo": repo,
-            "deps_in": len(deps_in), "deps_accepted": accepted_deps,
-            "services_in": len(svcs_in), "services_accepted": accepted_svcs,
-            "language": lang, "root_hash": root_hash,
-        })
-
-        return {
-            "status": "updated",
-            "repo": repo,
-            "deps_accepted": accepted_deps,
-            "services_accepted": accepted_svcs,
-            "deps_total": len(profile["deps"]),
-            "services_total": len(profile["services"]),
-            "languages_total": len(profile.get("languages", {})),
-            "repos_seen": len(repos_seen),
+    # Deps
+    deps_out = profile.setdefault("deps", {})
+    for ecosystem, name, version in deps_in:
+        key = f"{ecosystem}:{name}"
+        if _source_blocked_by_tombstone(profile, "deps", key, repo, ts):
+            tombstones_applied += 1
+            continue
+        _clear_tombstone_after_resurrection(profile, "deps", key, repo, ts)
+        is_new_key = key not in deps_out
+        entry = deps_out.get(key) or {
+            "ecosystem": ecosystem, "name": name,
+            "versions": [], "sources": [],
         }
+        # Versions — now timestamped records; cap deterministically.
+        if version:
+            versions = entry.setdefault("versions", [])
+            existing = next(
+                (v for v in versions if v.get("version") == version), None,
+            )
+            if existing:
+                existing["last_seen"] = ts
+            else:
+                versions.append({"version": version, "last_seen": ts})
+            entry["versions"] = _cap_versions(versions, _MAX_VERSIONS_PER_DEP)
+        # Source provenance
+        sources = entry["sources"]
+        src = next((s for s in sources if s.get("repo") == repo), None)
+        if src:
+            src["last_seen"] = ts
+            if version:
+                src["version"] = version
+        else:
+            sources.append({
+                "repo": repo, "version": version,
+                "first_seen": ts, "last_seen": ts,
+            })
+        entry["sources"] = _cap_sources(sources, _MAX_SOURCES_PER_DEP)
+        deps_out[key] = entry
+        accepted_deps += 1
+        if is_new_key and len(deps_out) > _MAX_DEPS:
+            profile["deps"] = _cap_bucket(deps_out, _MAX_DEPS)
+            deps_out = profile["deps"]
+
+    # Services
+    svcs_out = profile.setdefault("services", {})
+    for name, detected_via, evidence in svcs_in:
+        if _source_blocked_by_tombstone(profile, "services", name, repo, ts):
+            tombstones_applied += 1
+            continue
+        _clear_tombstone_after_resurrection(profile, "services", name, repo, ts)
+        is_new_key = name not in svcs_out
+        entry = svcs_out.get(name) or {"name": name, "sources": []}
+        sources = entry["sources"]
+        src = next((s for s in sources if s.get("repo") == repo), None)
+        if src:
+            src["last_seen"] = ts
+            src["detected_via"] = detected_via
+            src["evidence"] = evidence
+        else:
+            sources.append({
+                "repo": repo, "first_seen": ts, "last_seen": ts,
+                "detected_via": detected_via, "evidence": evidence,
+            })
+        entry["sources"] = _cap_sources(sources, _MAX_SOURCES_PER_SERVICE)
+        _refresh_service_evidence(entry)
+        svcs_out[name] = entry
+        accepted_svcs += 1
+        if is_new_key and len(svcs_out) > _MAX_SERVICES:
+            profile["services"] = _cap_bucket(svcs_out, _MAX_SERVICES)
+            svcs_out = profile["services"]
+
+    return profile, {
+        "repo": repo,
+        "deps_accepted": accepted_deps,
+        "services_accepted": accepted_svcs,
+        "deps_in": len(deps_in),
+        "services_in": len(svcs_in),
+        "language": lang,
+        "tombstones_applied": tombstones_applied,
+    }
+
+
+def update_from_repo(user_id: str, snapshot: dict,
+                      observed_clear_epoch: int = 0) -> dict:
+    """P2.4 v2 — merge a connected-repo snapshot via CAS-with-retry. The
+    browser MUST send `observed_clear_epoch` (defaults to 0 for cold-path
+    compatibility); a stale snapshot pre-dating any clear we know about
+    raises SnapshotPreClear → caller 409.
+
+    Raises:
+        SnapshotPreClear when observed_clear_epoch < current epoch.
+        CommitConflict when CAS retries exhaust.
+    """
+    _validate_id(user_id, kind="user_id")
+    _validate_snapshot(snapshot)
+    ts = _now_ms()
+
+    # The local lock is kept as a fast path for the same-process case so two
+    # threads on one backend don't both round-trip to the sidecar to discover
+    # one is stale. Cross-device serialization is the sidecar's job (CAS).
+    with _profile_lock:
+        for attempt in range(_MAX_CAS_ATTEMPTS):
+            try:
+                profile, prev_root_hash = read_profile_with_root_hash(user_id)
+            except storage_client.PointerCorrupt:
+                raise
+            if profile is None:
+                profile = _empty_profile(user_id)
+
+            current_epoch = int(profile.get("clear_epoch") or 0)
+            if int(observed_clear_epoch or 0) < current_epoch:
+                raise SnapshotPreClear(current_epoch)
+
+            merged, stats = _apply_snapshot(profile, snapshot, ts)
+            try:
+                new_root_hash = _cas_commit_profile(
+                    user_id, merged, expected_root_hash=prev_root_hash)
+            except storage_client.StaleVersion:
+                continue
+            except storage_client.AmbiguousCommitError as exc:
+                post = storage_client.get_current(_logical_key(user_id))
+                if post == exc.candidate_root_hash:
+                    new_root_hash = exc.candidate_root_hash
+                else:
+                    # Either unchanged (== prev_root_hash) OR someone else
+                    # raced ahead. Either way: re-read and try again.
+                    continue
+            _append_index(user_id, {
+                "ts": ts, "kind": "TECH_PROFILE_UPDATED",
+                "user_id": user_id, "repo": stats["repo"],
+                "deps_in": stats["deps_in"], "deps_accepted": stats["deps_accepted"],
+                "services_in": stats["services_in"],
+                "services_accepted": stats["services_accepted"],
+                "language": stats["language"],
+                "cas_attempts": attempt + 1,
+                "prev_root_hash": prev_root_hash or "",
+                "new_root_hash": new_root_hash,
+                "tombstones_applied": stats["tombstones_applied"],
+            })
+            return {
+                "status": "updated",
+                "repo": stats["repo"],
+                "deps_accepted": stats["deps_accepted"],
+                "services_accepted": stats["services_accepted"],
+                "deps_total": len(merged.get("deps", {})),
+                "services_total": len(merged.get("services", {})),
+                "languages_total": len(merged.get("languages", {})),
+                "repos_seen": len(merged.get("repos_seen") or []),
+                "clear_epoch": current_epoch,
+            }
+        raise CommitConflict("update_from_repo CAS exhausted")
 
 
 # ── Affinity scoring ─────────────────────────────────────────────────────

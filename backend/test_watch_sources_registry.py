@@ -35,17 +35,19 @@ def _opt_in(user_id: str = "alice") -> None:
 
 def _seed_profile(user_id: str, deps: list[tuple[str, str, str]]) -> None:
     """deps = list of (ecosystem, name, version). Match the on-disk
-    schema (v2) that _normalize_profile_schema enforces."""
+    schema (v3 — versions are {version, last_seen} records, plus the
+    P2.4 v2 cross-device fields)."""
     profile = {
         "schema_version": tech_profile.SCHEMA_VERSION,
         "user_id": user_id,
         "updated_at": 0,
+        "clear_epoch": 0,
         "repos_seen": ["owner/test"],
         "deps": {
             f"{eco}:{name}": {
                 "ecosystem": eco,
                 "name": name,
-                "versions": [version],
+                "versions": [{"version": version, "last_seen": 0}],
                 "sources": [{
                     "version": version,
                     "repo": "owner/test",
@@ -57,6 +59,8 @@ def _seed_profile(user_id: str, deps: list[tuple[str, str, str]]) -> None:
         },
         "services": {},
         "languages": {},
+        "_profile_cleared_at": None,
+        "tombstones": {},
     }
     with tech_profile._profile_lock:
         tech_profile._write_profile(user_id, profile)
@@ -355,7 +359,7 @@ def test_coalesce_two_versions_same_dep_unions_instances(monkeypatch):
             "npm:react": {
                 "ecosystem": "npm",
                 "name": "react",
-                "versions": ["16.0.0", "17.0.0"],
+                "versions": [{"version": "16.0.0", "last_seen": 0}, {"version": "17.0.0", "last_seen": 0}],
                 "sources": [
                     {"version": "16.0.0", "repo": "owner/app1",
                      "last_seen": 0, "first_seen": 0},
@@ -439,7 +443,7 @@ def test_partial_fetch_failure_preserves_prior_versions(monkeypatch):
         "deps": {
             "npm:react": {
                 "ecosystem": "npm", "name": "react",
-                "versions": ["16.0.0", "17.0.0"],
+                "versions": [{"version": "16.0.0", "last_seen": 0}, {"version": "17.0.0", "last_seen": 0}],
                 "sources": [
                     {"version": "16.0.0", "repo": "owner/app1",
                      "last_seen": 0, "first_seen": 0},
@@ -591,7 +595,7 @@ def test_version_only_drift_during_fetch_aborts_commit(monkeypatch):
                 "deps": {
                     "npm:react": {
                         "ecosystem": "npm", "name": "react",
-                        "versions": ["18.0.0"],
+                        "versions": [{"version": "18.0.0", "last_seen": 0}],
                         "sources": [{
                             "version": "18.0.0", "repo": "owner/test",
                             "last_seen": 0, "first_seen": 0,
