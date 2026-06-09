@@ -1805,7 +1805,23 @@ async def session_event(req: Request):
             }
             # P1.3: route hot-path events to this session's pending log.
             pending_log.set_current(session_id, user_id)
-            pending_log.append_current("lifecycle", {"event": "start", "user_id": user_id, "started_at": started_at})
+            # Best-effort write-ahead. The frontend can fire session START
+            # before the user signs the unlock (auto-session-on-boot races
+            # /api/encryption/derive), so the wallet key may not be cached
+            # yet → append_current raises MemoryLocked. That MUST NOT abort
+            # the standup below: the templated standup needs no key, and
+            # channel.publish already swallows its own pending_log
+            # MemoryLocked the same way. The lifecycle marker is
+            # reconstructable from started_at on the channel events anyway.
+            try:
+                pending_log.append_current(
+                    "lifecycle",
+                    {"event": "start", "user_id": user_id,
+                     "started_at": started_at})
+            except (MemoryLocked, WrongKey):
+                print("[session] lifecycle write-ahead skipped (memory "
+                      "locked) — standup proceeds, write-ahead resumes "
+                      "after unlock")
             print(f"[session] start sid={session_id[:12]}... uid={user_id[:8]}... started_at={started_at}")
 
         # Stage 1 (append-only UX): placeholder while memory is consulted. In the
