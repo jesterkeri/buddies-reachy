@@ -356,13 +356,20 @@ def clear_profile(user_id: str) -> dict:
     with _profile_lock:
         committed_root_hash: str | None = None
         prior_versions: list[dict] = []
+        cleared: dict | None = None
         for attempt in range(_MAX_CAS_ATTEMPTS):
             try:
                 profile, prev_root_hash = read_profile_with_root_hash(user_id)
             except storage_client.StorageError as exc:
-                storage_error = str(exc)[:200]
-                failed_versions = 1
-                break
+                # Codex r1 MAJOR — fail closed. Falling through to old-root
+                # deletion + audit wipe BEFORE a tombstone envelope commits
+                # would lose the clear intent on next read while still
+                # destroying prior versions. Re-raise as a typed conflict so
+                # the api layer can return 503/409 and the operator can
+                # retry once the storage transient clears.
+                raise CommitConflict(
+                    f"clear_profile read failed: {str(exc)[:200]}"
+                ) from exc
             if profile is None:
                 cleared = _empty_profile(user_id)
                 cleared["clear_epoch"] = 1

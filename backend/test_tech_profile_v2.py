@@ -325,6 +325,37 @@ def test_clear_profile_on_empty_starts_at_epoch_one(monkeypatch):
     assert result["clear_epoch"] == 1
 
 
+def test_clear_profile_fails_closed_on_storage_error(monkeypatch):
+    """Codex r1 MAJOR regression — read failing must NOT fall through to
+    old-root delete / audit wipe before the tombstone envelope commits.
+    Re-raised as CommitConflict so callers know to retry."""
+    fake = install_storage(monkeypatch)
+    unlock("alice")
+    import storage_client
+    import tech_profile
+
+    # Seed a profile so there's something to delete + an audit file to
+    # wipe — proves the fail-closed path doesn't touch them.
+    tech_profile.update_from_repo("alice", _snap(), observed_clear_epoch=0)
+    blobs_before = dict(fake.blobs)
+    items_before = list(fake.items)
+    audit_path = tech_profile._index_path("alice")
+    audit_existed_before = audit_path.exists()
+
+    def raise_storage_error(_logical_key):
+        raise storage_client.StorageError("simulated read failure")
+
+    monkeypatch.setattr(storage_client, "get_current", raise_storage_error)
+    with pytest.raises(tech_profile.CommitConflict):
+        tech_profile.clear_profile("alice")
+
+    # Storage state is unchanged — no deletes occurred.
+    assert fake.blobs == blobs_before
+    assert fake.items == items_before
+    # Audit log not wiped.
+    assert audit_path.exists() == audit_existed_before
+
+
 # ── AmbiguousCommitError disambiguation ───────────────────────────────
 
 

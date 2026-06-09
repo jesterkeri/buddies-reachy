@@ -91,15 +91,18 @@ async function withKeyMutex(logical_key, fn) {
   const prev = keyMutexes.get(logical_key) || Promise.resolve();
   let release;
   const next = new Promise((r) => (release = r));
-  keyMutexes.set(logical_key, prev.then(() => next));
+  // Codex r1 MAJOR — capture the inserted promise ONCE. `prev.then(() => next)`
+  // creates a fresh Promise object each time it is evaluated, so the cleanup
+  // identity check below would always be false and the map would leak per
+  // distinct logical_key. Same chain semantics, no leak.
+  const inserted = prev.then(() => next);
+  keyMutexes.set(logical_key, inserted);
   try {
     await prev;
     return await fn();
   } finally {
     release();
-    // Clean up if no further waiters chained on us. Safe because Promise
-    // identity is stable.
-    if (keyMutexes.get(logical_key) === prev.then(() => next)) {
+    if (keyMutexes.get(logical_key) === inserted) {
       keyMutexes.delete(logical_key);
     }
   }
