@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import type { TabId } from '../../types';
 import { useSession, startSession, endSession, getElapsedSeconds } from '../session/sessionStore';
+import { signOut } from '../../auth/session';
 
 interface TopNavProps {
   activeTab: TabId;
@@ -32,7 +34,19 @@ function formatTimer(seconds: number): string {
 
 export default function TopNav({ activeTab, onTabChange }: TopNavProps) {
   const session = useSession();
+  const queryClient = useQueryClient();
   const [elapsed, setElapsed] = useState(0);
+  const [signingOut, setSigningOut] = useState(false);
+
+  const handleSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut(queryClient);
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   // Update timer every second when session is active
   useEffect(() => {
@@ -105,6 +119,16 @@ export default function TopNav({ activeTab, onTabChange }: TopNavProps) {
         )}
 
         <span className="text-[--color-red] text-xs font-mono">● LIVE</span>
+
+        <button
+          onClick={handleSignOut}
+          disabled={signingOut}
+          title="Sign out — clears the session cookie and wallet-derived key from RAM"
+          className="px-2.5 py-1 text-[10px] font-display uppercase border-2 transition-all hover:opacity-80 disabled:opacity-50"
+          style={{ backgroundColor: 'transparent', borderColor: 'rgba(242,244,243,0.3)', color: '#F2F4F3' }}
+        >
+          {signingOut ? '...' : 'SIGN OUT'}
+        </button>
       </div>
     </header>
   );
