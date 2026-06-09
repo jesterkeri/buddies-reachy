@@ -28,6 +28,18 @@ from agents.prompts import AGENT_NAMES
 
 _MENTION_RE = re.compile(r"@([\w][\w ]*[\w])(?=\s|$|[.,!?])")
 
+# Pre-compiled word-boundary patterns per domain keyword. Substring matching
+# (`kw in lower`) on a 4-char keyword like "code" wrongly catches
+# "Code4rena" (a bug-bounty platform) and routes a Bounty Hunter message to
+# Hawk. Word-boundary regex requires the keyword to be its own token. The
+# trailing `s?` covers the regular-plural case ("audit" → "audits",
+# "task" → "tasks"); irregular plurals like "bounties" / "vulnerabilities"
+# are listed explicitly in DOMAIN_KEYWORDS so they still match.
+_KEYWORD_PATTERNS = {
+    agent: [re.compile(rf"\b{re.escape(kw)}s?\b", re.IGNORECASE) for kw in kws]
+    for agent, kws in DOMAIN_KEYWORDS.items()
+}
+
 # Bundle 4 v1.1 — extracted from the api.py magic literal. The Step-3 LLM
 # fallback is only worth the round-trip when the message has enough
 # substance for a classifier to disambiguate. Tuned conservatively:
@@ -80,10 +92,13 @@ def route(content: str) -> tuple[str, bool, bool]:
         if agent.lower() in lower:
             return agent, True, False
 
-    # Step 2: keyword domain scoring -> inferred (Buddy relays)
+    # Step 2: keyword domain scoring -> inferred (Buddy relays).
+    # Uses word-boundary regex so "code" doesn't match "Code4rena", "task"
+    # doesn't match "task5x", etc. The regex itself is case-insensitive so
+    # we search the original content rather than the lower-cased copy.
     best, best_score = None, 0
-    for agent, kws in DOMAIN_KEYWORDS.items():
-        score = sum(1 for kw in kws if kw in lower)
+    for agent, patterns in _KEYWORD_PATTERNS.items():
+        score = sum(1 for pat in patterns if pat.search(content))
         if score > best_score:
             best, best_score = agent, score
     if best and best_score > 0:

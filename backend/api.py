@@ -832,6 +832,10 @@ async def send_message(sid: str, req: Request):
         # while the autonomous-messages poller dedupes by `auto-<...>`-derived
         # ids and the same Buddy reply renders twice in the chat.
         rid = f"resp-{uuid.uuid4().hex[:10]}"
+        # Attribution = which agent the user-facing bubble should show.
+        # Default to Buddy (the receptionist's voice); the inferred-routing
+        # branch may override to the specialist on same-model passthrough.
+        effective_from = "Buddy"
         if target == "Buddy":
             reply = specialist_text
             channel.publish("Buddy", "User", reply, id=rid)
@@ -841,6 +845,7 @@ async def send_message(sid: str, req: Request):
             # war-room copy for provenance (to="Team" -> not duplicated in chat).
             reply = specialist_text
             channel.publish(target, "Team", specialist_text, id=rid)
+            effective_from = target
         else:
             # Inferred routing — specialist's raw work goes war-room only and
             # Buddy relays to the chat (the only main-chat bubble).
@@ -849,8 +854,14 @@ async def send_message(sid: str, req: Request):
             same_model = (buddy_cfg.base_url == cfg.base_url
                           and buddy_cfg.model == cfg.model)
             if same_model:
-                # GLM-only: skip the extra paraphrase call; Buddy voices it.
+                # GLM-only: skip the extra paraphrase call. The content is the
+                # specialist's verbatim output — pretending Buddy "voiced" it
+                # is dishonest (#97). Attribute the bubble to the specialist
+                # instead, matching the explicit-@mention case. The cost saving
+                # (no relay LLM call) is preserved; only the bubble name
+                # changes.
                 reply = specialist_text
+                effective_from = target
             else:
                 call_agent, call_kind = "Buddy", "relay"
                 _set_state("Buddy", "working")
@@ -918,16 +929,23 @@ async def send_message(sid: str, req: Request):
             print(f"[chief-auto-trigger] append_task failed: {exc}")
 
     # rid was generated up-front (see above) so channel + agentResponse share it.
-    session["messages"].append({"id": rid, "from": "Buddy", "content": reply,
+    # `effective_from` is the agent the bubble should show in the user's chat
+    # panel — Buddy for the receptionist + true-relay paths, the specialist
+    # for explicit @mentions and same-model inferred-routing passthrough (#97).
+    session["messages"].append({"id": rid, "from": effective_from, "content": reply,
                                 "timestamp": _now()})
-    # P1.3 write-ahead: record the chat reply (as seen by the user, attributed
-    # to Buddy in the receptionist case; routedTo carries the true author).
     pending_log.append_current("chat_reply", {
-        "id": rid, "from": "Buddy", "routed_to": target, "content": reply,
+        "id": rid, "from": effective_from, "routed_to": target, "content": reply,
     })
     # routedTo lets the voice adapter play the specialist's signature pose
     # (relay-quote) before Buddy speaks. Harmless extra field for the web UI.
-    return {"agentResponse": {"text": reply, "responseId": rid, "routedTo": target}}
+    # actualAgent lets the frontend override its default `findTargetAgent`
+    # (which returns Buddy for any non-@mention message) so the chat bubble
+    # is attributed to whoever actually produced the content.
+    return {"agentResponse": {
+        "text": reply, "responseId": rid, "routedTo": target,
+        "actualAgent": effective_from,
+    }}
 
 
 @core_app.get("/api/messaging/sessions/{sid}/messages")

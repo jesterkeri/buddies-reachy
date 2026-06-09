@@ -735,14 +735,27 @@ export function useSendMessage() {
         // Extract agent response
         const agentResponse = data?.agentResponse;
         if (agentResponse && agentResponse.text) {
+          // The backend tells us which agent actually voiced the reply via
+          // `actualAgent`. For the explicit @mention case this matches
+          // `targetAgent` already; for the inferred-routing same-model
+          // passthrough (#97), the specialist's content gets attributed to
+          // the specialist instead of pretending Buddy "voiced" it. Find the
+          // matching agent record so the color + id render correctly; fall
+          // back to targetAgent if the backend didn't send the field (older
+          // backend or unrecognized name).
+          const actualName: string =
+            (typeof agentResponse.actualAgent === 'string' && agentResponse.actualAgent) ||
+            targetAgent.name;
+          const actualAgent =
+            agents.find((a) => a.name === actualName) || targetAgent;
           const responseMsg: ChatMessage = {
             id: agentResponse.responseId || `agent-${Date.now()}`,
-            authorId: targetAgent.id,
-            authorName: targetAgent.name,
+            authorId: actualAgent.id,
+            authorName: actualAgent.name,
             isAgent: true,
             content: agentResponse.text,
             timestamp: Date.now(),
-            agentColor: targetAgent.color,
+            agentColor: actualAgent.color,
           };
           seenMessageIds.add(responseMsg.id);
           // The poller (above, ~line 580) generates `${id}-send` for any
@@ -756,7 +769,7 @@ export function useSendMessage() {
           queryClient.setQueryData<ChatMessage[]>(['allMessages', activeSessionId], allMessages);
 
           // Log to Intel feed
-          pushEvent('message', targetAgent.name, agentResponse.text.slice(0, 100));
+          pushEvent('message', actualAgent.name, agentResponse.text.slice(0, 100));
         } else {
           // Agent didn't respond — add error message
           const errMsg: ChatMessage = {

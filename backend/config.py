@@ -108,18 +108,27 @@ def all_model_configs() -> dict[str, ModelConfig]:
 # DOMAIN_MAP. Used by the deterministic Step-2 of the triage ladder so most user
 # turns route with ZERO extra LLM calls.
 DOMAIN_KEYWORDS = {
-    "Chief": ["task", "priority", "standup", "meeting", "schedule", "deadline",
-              "plan", "coordinate", "delegate", "assign", "focus", "today"],
-    "Hawk": ["code", "review", "security", "bug", "vulnerability", "test", "audit",
-             "pr", "commit", "smart contract", "solidity", "reentrancy", "gas"],
-    "Radar": ["research", "documentation", "docs", "dependency", "cve",
-              "breaking change", "migration", "tutorial", "github", "advisory"],
-    "Bounty Hunter": ["hackathon", "bounty", "grant", "opportunity", "job",
-                      "freelance", "competition", "prize", "gig"],
-    "Buddy": ["food", "lunch", "dinner", "restaurant", "hotel", "break", "rest",
-              "wellness", "coffee", "snack", "exercise", "stretch", "morale",
-              "celebrate", "location", "cafe", "pizza", "recommend", "music",
-              "playlist", "hydrate", "session"],
+    # triage.py builds word-boundary regexes from these with a trailing `s?`
+    # so regular plurals work automatically ("audit" → "audits"). Irregular
+    # plurals (y → ies, x → es) must be listed explicitly because regex
+    # can't pluralize English. When adding entries, prefer the SINGULAR
+    # form plus the explicit irregular plural where relevant.
+    "Chief": ["task", "priority", "priorities", "standup", "meeting",
+              "schedule", "deadline", "plan", "coordinate", "delegate",
+              "assign", "focus", "today"],
+    "Hawk": ["code", "review", "security", "bug", "vulnerability",
+             "vulnerabilities", "test", "audit", "pr", "commit",
+             "smart contract", "solidity", "reentrancy", "gas"],
+    "Radar": ["research", "documentation", "docs", "dependency",
+              "dependencies", "cve", "breaking change", "migration",
+              "tutorial", "github", "advisory", "advisories"],
+    "Bounty Hunter": ["hackathon", "bounty", "bounties", "grant",
+                      "opportunity", "opportunities", "job", "freelance",
+                      "competition", "prize", "gig"],
+    "Buddy": ["food", "lunch", "dinner", "restaurant", "hotel", "break",
+              "rest", "wellness", "coffee", "snack", "exercise", "stretch",
+              "morale", "celebrate", "location", "cafe", "pizza",
+              "recommend", "music", "playlist", "hydrate", "session"],
 }
 
 # Server ports

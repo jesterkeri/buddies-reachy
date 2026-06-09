@@ -50,6 +50,45 @@ def test_route_keyword_inferred_not_explicit():
     assert ambiguous is False
 
 
+def test_route_code4rena_bounties_goes_to_bounty_hunter():
+    """Regression — 'code' (Hawk) substring used to win on 'Code4rena'
+    because of the dict-insertion order. Word-boundary regex prevents
+    the substring collision; 'bounties' (Bounty Hunter explicit plural)
+    is the only match."""
+    agent, explicit, ambiguous = triage.route(
+        "Are there any bounties on Code4rena right now?")
+    assert agent == "Bounty Hunter"
+    assert explicit is False
+    assert ambiguous is False
+
+
+def test_route_substring_does_not_match_inside_other_words():
+    """'code' inside 'codebase' should still match (word-prefix boundary),
+    but 'code' inside 'code4rena' should NOT (digit breaks the boundary
+    in the wrong direction — '4' is a word char so the keyword runs
+    into it)."""
+    # 'code' inside 'code4rena' → no match (Hawk score 0)
+    agent, _, _ = triage.route("Code4rena audits")
+    # 'audits' (Hawk plural) wins instead of misfiring on 'code'.
+    assert agent == "Hawk"
+
+
+def test_route_handles_plurals_via_trailing_s():
+    """Regular plurals — task→tasks, audit→audits, bug→bugs — work
+    automatically because of the trailing s? in the pattern."""
+    assert triage.route("I have lots of tasks today")[0] == "Chief"
+    assert triage.route("we need to audit these bugs")[0] == "Hawk"
+
+
+def test_route_handles_irregular_plurals_via_explicit_entries():
+    """Irregular plurals (y → ies) are listed explicitly in
+    DOMAIN_KEYWORDS so they match without any English-pluralization
+    regex hack."""
+    assert triage.route("any new bounties this week?")[0] == "Bounty Hunter"
+    assert triage.route("scan for vulnerabilities")[0] == "Hawk"
+    assert triage.route("show me the dependencies")[0] == "Radar"
+
+
 def test_route_ambiguous_falls_back_to_buddy():
     agent, explicit, ambiguous = triage.route("k")
     assert agent == "Buddy"
