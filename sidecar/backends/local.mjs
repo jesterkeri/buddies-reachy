@@ -27,6 +27,14 @@ export class Local {
     // Content-addressed root_hash (sha256 of ciphertext) — matches the spirit of
     // 0G Storage's content addressing, so logic built on this is portable.
     const root_hash = crypto.createHash('sha256').update(buf).digest('hex');
+    // Resilience: ensure parent dirs exist on every put. init() runs at startup
+    // but the dirs can disappear out from under us (operator wipes
+    // ~/.buddies/storage to reset state; antivirus quarantines them; user
+    // mid-runs a tmpfs swap). Without this, every subsequent put fails with
+    // ENOENT and memory finalize crashes silently. mkdir -p is idempotent and
+    // fast enough to do on every write.
+    await fs.mkdir(this.blobsDir, { recursive: true });
+    await fs.mkdir(this.metaDir, { recursive: true });
     await fs.writeFile(this._blobPath(root_hash), buf);
     const meta = {
       logical_key: logical_key ?? null,
