@@ -31,12 +31,19 @@ _MENTION_RE = re.compile(r"@([\w][\w ]*[\w])(?=\s|$|[.,!?])")
 # Pre-compiled word-boundary patterns per domain keyword. Substring matching
 # (`kw in lower`) on a 4-char keyword like "code" wrongly catches
 # "Code4rena" (a bug-bounty platform) and routes a Bounty Hunter message to
-# Hawk. Word-boundary regex requires the keyword to be its own token. The
-# trailing `s?` covers the regular-plural case ("audit" → "audits",
-# "task" → "tasks"); irregular plurals like "bounties" / "vulnerabilities"
-# are listed explicitly in DOMAIN_KEYWORDS so they still match.
+# Hawk. Word-boundary regex requires the keyword to be its own token. A
+# trailing `s?` covers the regular-plural case ("audit" → "audits"); irregular
+# plurals like "bounties" / "vulnerabilities" are listed explicitly in
+# DOMAIN_KEYWORDS so they still match. Codex r1 NIT — only add the `s?` when
+# the keyword doesn't already end in `s`, so "docs"/"gas" don't expand to the
+# silly forms `\bdocss?\b` / `\bgass?\b` (which would match "docss"/"gass").
+def _keyword_pattern(kw: str) -> "re.Pattern[str]":
+    suffix = "" if kw.endswith("s") else "s?"
+    return re.compile(rf"\b{re.escape(kw)}{suffix}\b", re.IGNORECASE)
+
+
 _KEYWORD_PATTERNS = {
-    agent: [re.compile(rf"\b{re.escape(kw)}s?\b", re.IGNORECASE) for kw in kws]
+    agent: [_keyword_pattern(kw) for kw in kws]
     for agent, kws in DOMAIN_KEYWORDS.items()
 }
 

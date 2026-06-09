@@ -877,8 +877,17 @@ async def send_message(sid: str, req: Request):
         _set_state("Buddy", "idle")  # relay may have left Buddy 'working' (Codex MINOR)
         receipts.record(call_agent, getattr(_MODEL_CACHE.get(call_agent), "model", "?"),
                         "error", 0, call_kind)
-        return {"agentResponse": {"text": f"({call_agent} is unavailable: {e})",
-                                  "responseId": f"err-{uuid.uuid4().hex[:8]}"}}
+        # Codex r1 MINOR — attribute the error bubble to whoever actually
+        # failed (call_agent: the specialist on a passthrough error, Buddy on
+        # a relay error). Without actualAgent the frontend falls back to
+        # targetAgent, which is usually right but wrong when Buddy's relay
+        # call is the thing that failed.
+        return {"agentResponse": {
+            "text": f"({call_agent} is unavailable: {e})",
+            "responseId": f"err-{uuid.uuid4().hex[:8]}",
+            "routedTo": target,
+            "actualAgent": call_agent,
+        }}
 
     # Bundle 4 — Pillar ④ Chief auto-trigger. If the user's message carries
     # a "track this" intent, Chief opens a task on their behalf. Best-

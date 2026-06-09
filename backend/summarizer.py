@@ -78,7 +78,14 @@ def _build_transcript(events: list[dict]) -> str:
             if c:
                 lines.append(f"User: {c}")
         elif kind == "chat_reply":
-            who = p.get("routed_to") or p.get("from") or "Buddy"
+            # Codex r1 MINOR — prefer `from` (the true author) over
+            # `routed_to` (always the specialist). On a true relay,
+            # Buddy paraphrased the specialist, so `from` is Buddy and
+            # `routed_to` is the specialist; attributing the relay text
+            # to the specialist would put words in their mouth they
+            # didn't write. #97 set `from` = effective_from so it is now
+            # always the correct author.
+            who = p.get("from") or "Buddy"
             c = (p.get("content") or "").strip()
             if c:
                 lines.append(f"{who}: {c}")

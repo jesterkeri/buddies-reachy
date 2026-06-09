@@ -89,6 +89,20 @@ def test_route_handles_irregular_plurals_via_explicit_entries():
     assert triage.route("show me the dependencies")[0] == "Radar"
 
 
+def test_route_keyword_already_ending_in_s_has_no_double_suffix():
+    """Codex r1 NIT — keywords that already end in 's' ('docs', 'gas')
+    must NOT get the trailing `s?` (which would build the silly
+    `\\bdocss?\\b` matching 'docss'). The base form still matches."""
+    # 'docs' is a Radar keyword; still routes on the literal token.
+    assert triage.route("can you pull the docs for this?")[0] == "Radar"
+    # 'gas' is a Hawk keyword; still matches.
+    assert triage.route("how do I lower gas on this contract?")[0] == "Hawk"
+    # The pattern for an s-ending keyword has no trailing s?.
+    pat = triage._keyword_pattern("docs")
+    assert pat.pattern == r"\bdocs\b"
+    assert triage._keyword_pattern("audit").pattern == r"\baudits?\b"
+
+
 def test_route_ambiguous_falls_back_to_buddy():
     agent, explicit, ambiguous = triage.route("k")
     assert agent == "Buddy"
