@@ -827,15 +827,20 @@ async def send_message(sid: str, req: Request):
             {"id": f"t-{uuid.uuid4().hex[:8]}", "from": target, "to": "Team",
              "content": specialist_text}, _model)
 
+        # Generate rid up-front so channel.publish and agentResponse share one
+        # id; otherwise the frontend's mutation handler dedupes by `resp-<...>`
+        # while the autonomous-messages poller dedupes by `auto-<...>`-derived
+        # ids and the same Buddy reply renders twice in the chat.
+        rid = f"resp-{uuid.uuid4().hex[:10]}"
         if target == "Buddy":
             reply = specialist_text
-            channel.publish("Buddy", "User", reply)
+            channel.publish("Buddy", "User", reply, id=rid)
         elif explicit:
             # User explicitly asked for this agent — it answers AS itself; the
             # frontend renders the bubble under that agent's name. Also drop a
             # war-room copy for provenance (to="Team" -> not duplicated in chat).
             reply = specialist_text
-            channel.publish(target, "Team", specialist_text)
+            channel.publish(target, "Team", specialist_text, id=rid)
         else:
             # Inferred routing — specialist's raw work goes war-room only and
             # Buddy relays to the chat (the only main-chat bubble).
@@ -912,7 +917,7 @@ async def send_message(sid: str, req: Request):
         except Exception as exc:
             print(f"[chief-auto-trigger] append_task failed: {exc}")
 
-    rid = f"resp-{uuid.uuid4().hex[:10]}"
+    # rid was generated up-front (see above) so channel + agentResponse share it.
     session["messages"].append({"id": rid, "from": "Buddy", "content": reply,
                                 "timestamp": _now()})
     # P1.3 write-ahead: record the chat reply (as seen by the user, attributed

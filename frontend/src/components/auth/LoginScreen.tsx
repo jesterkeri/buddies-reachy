@@ -82,7 +82,7 @@ export default function LoginScreen({ queryClient, onAuthenticated }: Props) {
         </div>
         {error && <p className="border-2 border-red p-3 text-sm font-bold">{error}</p>}
         <button className="bg-teal border-4 border-ink px-4 py-3 font-bold" disabled={busy} onClick={signIn}>
-          {busy ? 'WAITING FOR WALLET...' : 'SIGN IN WITH ETHEREUM'}
+          {busy ? 'WAITING FOR WALLET...' : 'SIGN IN WITH 0G WALLET'}
         </button>
       </section>
       {pending && (

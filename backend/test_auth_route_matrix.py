@@ -81,7 +81,7 @@ def test_siwe_login_completes_pending_owner() -> None:
         "Sign in to your local Buddies developer companion.\n\n"
         "URI: http://localhost:5173\n"
         "Version: 1\n"
-        "Chain ID: 16601\n"
+        "Chain ID: 16661\n"
         f"Nonce: {nonce}\n"
         "Issued At: 2026-06-06T12:00:00.000Z"
     )

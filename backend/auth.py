@@ -483,7 +483,7 @@ def load_config() -> dict:
     if len(secret.encode()) < 32:
         raise SystemExit("[auth] BUDDIES_AUTH_SECRET must be at least 32 bytes")
     chain_allowlist = {
-        item.strip() for item in os.environ.get("BUDDIES_AUTH_CHAIN_ALLOWLIST", "16601").split(",") if item.strip()
+        item.strip() for item in os.environ.get("BUDDIES_AUTH_CHAIN_ALLOWLIST", "16661").split(",") if item.strip()
     }
     if not chain_allowlist or any(not item.isdigit() for item in chain_allowlist):
         raise SystemExit("[auth] invalid BUDDIES_AUTH_CHAIN_ALLOWLIST")

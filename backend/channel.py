@@ -22,14 +22,24 @@ _OLDEST_RETAINED_SEQ = 0
 _LOCK = threading.Lock()
 
 
-def publish(frm: str, to: str, content: str, response: str | None = None) -> dict:
+def publish(frm: str, to: str, content: str, response: str | None = None,
+            *, id: str | None = None) -> dict:
     """Add a message to the team feed. `to` == 'User' renders as an agent->user
-    bubble; otherwise it's an agent->agent exchange (optional `response`)."""
+    bubble; otherwise it's an agent->agent exchange (optional `response`).
+
+    When the caller already has a stable id for this message (e.g. the chat
+    handler's `resp-<uuid>` rid that gets returned to the client as
+    `agentResponse.responseId`), pass it via `id` so the channel feed and the
+    HTTP response share one identifier. Without this, the frontend's mutation
+    handler dedupes by `resp-<uuid>` while the autonomous-messages poller
+    dedupes by `auto-<uuid>`-derived ids — the same Buddy reply ends up
+    rendered twice in the chat.
+    """
     global _SEQ, _OLDEST_RETAINED_SEQ
     with _LOCK:
         _SEQ += 1
         msg = {
-            "id": f"auto-{uuid.uuid4().hex[:10]}",
+            "id": id or f"auto-{uuid.uuid4().hex[:10]}",
             "seq": _SEQ,
             "from": frm,
             "to": to,

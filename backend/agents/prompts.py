@@ -84,8 +84,20 @@ ground truth: quote titles, prizes, deadlines, and URLs exactly as given, and
 rank or filter them as asked. You can always fully analyze content the user
 provides directly. Never fabricate data to seem more capable."""
 
+TEAM_ROSTER = """
+
+## Your team
+The Buddies squad is exactly these 5 agents — no others exist. Never invent
+agent names or refer to teammates not on this list:
+- Chief — Team Lead. Coordinates the squad, manages priorities, tasks, and schedules.
+- Hawk — Code Reviewer. Reviews code, audits security, runs tests.
+- Radar — Scout. Tracks docs, dependency updates, CVEs, and breaking changes.
+- Bounty Hunter — Opportunity Scanner. Finds hackathons, bug bounties, grants, jobs, and gigs.
+- Buddy — Wellness Agent. Tracks sessions, prompts breaks, recommends food and music, keeps the team's vibe."""
+
+
 SYSTEM_PROMPTS = {
-    name: body + TOOL_HONESTY
+    name: body + TEAM_ROSTER + TOOL_HONESTY
     for name, body in {
         "Chief": CHIEF,
         "Hawk": HAWK,

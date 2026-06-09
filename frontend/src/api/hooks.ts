@@ -745,6 +745,12 @@ export function useSendMessage() {
             agentColor: targetAgent.color,
           };
           seenMessageIds.add(responseMsg.id);
+          // The poller (above, ~line 580) generates `${id}-send` for any
+          // msg.to === 'User'. The backend now reuses the same `resp-<uuid>`
+          // id on both `channel.publish` and the `agentResponse.responseId`
+          // return path, so the poller's `${id}-send` variant is also
+          // pre-registered here to keep dedup honest across the two sources.
+          seenMessageIds.add(`${responseMsg.id}-send`);
           allMessages = [...allMessages, responseMsg];
           saveMessagesFor(activeSessionId, allMessages);
           queryClient.setQueryData<ChatMessage[]>(['allMessages', activeSessionId], allMessages);
