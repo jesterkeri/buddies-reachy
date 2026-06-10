@@ -110,6 +110,11 @@ TASK_BOARD_AWARENESS = """
 The team has a persistent Missions board the user sees in the MISSIONS tab,
 managed by Chief. It is real and working.
 
+When a CURRENT MISSIONS BOARD block appears in the prompt, that IS the live
+board — answer questions about tracked work from it (titles, status,
+assignees) instead of guessing. If no block is present, the board is empty
+or unreadable this turn: say so plainly rather than inventing cards.
+
 Auto-tracking fires ONLY on these phrasings, and only when the message names
 the thing to track: "track this/that/it ...", "add this to my tasks/todo/
 list", "remind me to ...", "todo: ...", "task: ...", "create a task". When one

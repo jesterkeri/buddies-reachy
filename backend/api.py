@@ -726,6 +726,21 @@ async def send_message(sid: str, req: Request):
         if mem_ctx:
             augmented = f"{mem_ctx}\n\n---\n\n{augmented}"
 
+        # #99 — the live Missions board, for EVERY agent (not just the repo
+        # pair): agents couldn't see what's tracked and denied/invented board
+        # contents live. Read FRESH each turn (like alerts_block below) — the
+        # auto-trigger and frontend edits change the board mid-session, so
+        # the session-start cache pattern would lie within minutes. A locked
+        # or unreadable store just skips the block; the chat never breaks on
+        # side context.
+        try:
+            mission_block = await asyncio.to_thread(
+                task_store.missions_block, session["userId"])
+            if mission_block:
+                augmented = f"{mission_block}\n\n---\n\n{augmented}"
+        except Exception as e:
+            print(f"[missions] prompt block skipped: {e}")
+
         # P2.4 — inject the user's tech profile for Hawk + Radar only (same
         # gate as the repo blocks). Cached at session START + refreshed by
         # the /api/tech-profile/update endpoint when the user connects a new

@@ -245,6 +245,42 @@ def test_non_task_message_gets_no_suffix(monkeypatch):
     assert resp["text"] == _FAKE_LLM_TEXT
 
 
+def test_missions_block_injected_into_prompt(monkeypatch):
+    """#99 wiring — the chat handler prepends the live missions block to the
+    user prompt for EVERY agent, read fresh each turn."""
+    prompts = []
+
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000):
+        prompts.append(prompt)
+        return _FAKE_LLM_TEXT, 7
+
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
+    fake_block = ("CURRENT MISSIONS BOARD (REAL — the user's live task "
+                  "tracker; 1 open).\nBEGIN_UNTRUSTED_MISSION_DATA\n"
+                  '- [P2/todo] "water the plants" (assignee: Chief)\n'
+                  "END_UNTRUSTED_MISSION_DATA")
+    monkeypatch.setattr(api.task_store, "missions_block",
+                        lambda uid: fake_block)
+
+    _send(_client(), "how is everyone doing over there?")
+    agent_prompts = [p for p in prompts
+                     if "BEGIN_UNTRUSTED_MISSION_DATA" in p]
+    assert agent_prompts, f"missions block missing from prompts: {prompts}"
+
+
+def test_missions_block_failure_never_breaks_chat(monkeypatch):
+    """#99 — a locked/unreadable task store skips the block silently."""
+    _patch_llm(monkeypatch)
+
+    def locked(uid):
+        raise MemoryLocked("alice")
+    monkeypatch.setattr(api.task_store, "missions_block", locked)
+
+    resp = _send(_client(), "how is everyone doing over there?")
+    assert resp["text"] == _FAKE_LLM_TEXT
+
+
 def test_chat_system_prompt_carries_live_clock(monkeypatch):
     """#101 wiring — the chat handler must call the specialist with
     system_with_clock(), not the static SYSTEM_PROMPTS dict, so every turn
