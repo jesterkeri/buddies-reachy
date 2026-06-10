@@ -836,9 +836,20 @@ async def send_message(sid: str, req: Request):
         # Default to Buddy (the receptionist's voice); the inferred-routing
         # branch may override to the specialist on same-model passthrough.
         effective_from = "Buddy"
+        # Codex #98 r1 MAJOR — the receptionist (Buddy->User) channel copy is
+        # the ONE case where the same logical message (to="User", id=rid)
+        # renders in BOTH the war-room/Reachy feed and the chat. If we publish
+        # it here, before the auto-trigger appends the task confirmation to
+        # `reply`, the feed shows stale un-suffixed text while the chat shows
+        # the corrected "Done" text. Defer this publish until after the
+        # auto-trigger has finalized `reply`. (The explicit/inferred branches
+        # publish to="Team" provenance of the specialist's RAW work, which is
+        # intentionally distinct from the user-facing reply and must NOT carry
+        # the confirmation, so they publish here as before.)
+        defer_user_publish = False
         if target == "Buddy":
             reply = specialist_text
-            channel.publish("Buddy", "User", reply, id=rid)
+            defer_user_publish = True
         elif explicit:
             # User explicitly asked for this agent — it answers AS itself; the
             # frontend renders the bubble under that agent's name. Also drop a
@@ -932,17 +943,21 @@ async def send_message(sid: str, req: Request):
                 # reply. The prompt block (TASK_BOARD_AWARENESS) reduces the
                 # chance the LLM offers "want me to add it?", but the LLM may
                 # still do it sometimes — so the backend appends the source-of-
-                # truth confirmation rather than trusting the model. Branch on
-                # whether the request named a time: if it did, add the honest
-                # "tracked, not scheduled" caveat (Buddies has no scheduler).
+                # truth confirmation rather than trusting the model.
+                # Codex r1 MAJOR — the append alone doesn't neutralize a
+                # preceding LLM offer ("Want me to add it?" + "Done." reads as
+                # self-contradiction). Lead the confirmation with "Already
+                # handled — no need to confirm" so it explicitly RESOLVES any
+                # offer the model may have made, instead of just sitting next
+                # to it. Reads coherently whether or not the model offered.
                 confirm = (
-                    f"\n\n— Done. \"{title}\" is on your Missions board "
-                    f"(assigned to {assignee})."
+                    f"\n\n— Already handled, no need to confirm: \"{title}\" is "
+                    f"on your Missions board now (assigned to {assignee})."
                 )
                 if triage.has_temporal_request(content):
                     confirm += (
-                        " Heads up: I can track it there, but I can't ping you "
-                        "at a set time yet — Buddies doesn't have a scheduler — "
+                        " Heads up though — I can track it there, but I can't "
+                        "ping you at a set time yet (Buddies has no scheduler), "
                         "so keep an eye on the board."
                     )
                 reply += confirm
@@ -954,14 +969,36 @@ async def send_message(sid: str, req: Request):
                     "Close one in the Tasks tab to make room.")
                 # #98 — same deterministic honesty on the failure path: tell the
                 # user in-chat it did NOT land, don't leave them thinking it did.
+                # "Actually, scratch that" resolves any preceding LLM "done!".
                 reply += (
-                    f"\n\n— Heads up: I couldn't add \"{title}\" to your "
-                    f"Missions board — you're at the "
+                    f"\n\n— Actually, scratch that — I couldn't add \"{title}\" "
+                    f"to your Missions board; you're at the "
                     f"{task_store.MAX_TASKS_PER_ENTITY}-task cap. Close one in "
                     "the Missions tab and ask again."
                 )
         except Exception as exc:
+            # Codex r1 MAJOR — a storage exception used to be ONLY logged. But
+            # the prompt block tells agents the card is already created, so the
+            # LLM reply may claim "it's on your board" while nothing landed.
+            # Append an honest failure line so the user isn't misled, and drop
+            # a war-room provenance note.
             print(f"[chief-auto-trigger] append_task failed: {exc}")
+            channel.publish(
+                "Chief", "Team",
+                f"Task store error while tracking \"{title}\": {str(exc)[:120]}")
+            reply += (
+                f"\n\n— Actually, scratch that — I hit a snag saving \"{title}\" "
+                "to your Missions board (storage error), so it did NOT get "
+                "tracked. Try again in a moment."
+            )
+
+    # Codex #98 r1 MAJOR — the deferred receptionist publish. Now that the
+    # auto-trigger has finalized `reply` (with any task confirmation), emit the
+    # Buddy->User channel copy so the war-room/Reachy feed and the chat agree
+    # on the exact text. The frontend dedupes this against the agentResponse
+    # via the pre-registered `${rid}-send` id, so the chat still renders once.
+    if defer_user_publish:
+        channel.publish("Buddy", "User", reply, id=rid)
 
     # rid was generated up-front (see above) so channel + agentResponse share it.
     # `effective_from` is the agent the bubble should show in the user's chat
