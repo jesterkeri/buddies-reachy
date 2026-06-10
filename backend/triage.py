@@ -62,7 +62,9 @@ _TASK_INTENT_RE = re.compile(
     r"\b("
     r"track (?:this|that|it|the(?:se)?)|"
     r"add (?:this|that|it)?\s*to\s+(?:my\s+)?(?:tasks?|todo|list)|"
-    r"remind me to|"
+    # Codex #98 r3 MINOR — \b after "to" so "remind me tomorrow" doesn't
+    # partial-match "remind me to" + leave a card titled "morrow".
+    r"remind me to\b|"
     r"todo[:\s]|"
     r"task[:\s]|"
     r"create a task|"

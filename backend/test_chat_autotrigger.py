@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 import api
 import auth
 import channel
-from encryption_errors import MemoryLocked
+from encryption_errors import MemoryLocked, WrongKey
 
 _HDRS = {"Origin": "http://localhost:5173", "X-Buddies-CSRF": "1"}
 
@@ -151,6 +151,35 @@ def test_memory_locked_gets_tailored_copy(monkeypatch):
     assert "memory is locked" in resp["text"]
     assert "did NOT get tracked" in resp["text"]
     assert "Try again in a moment" not in resp["text"]
+
+
+def test_wrong_key_gets_tailored_copy(monkeypatch):
+    """Codex r3 NIT — pin the WrongKey branch too: honest non-retry copy,
+    no 'try again in a moment' (retrying can never fix a sealed blob)."""
+    _patch_llm(monkeypatch)
+
+    def sealed(uid, task):
+        raise WrongKey("AES-GCM tag mismatch")
+    monkeypatch.setattr(api.task_store, "append_task", sealed)
+
+    resp = _send(_client(), "todo: water the office plants")
+    assert "did NOT get tracked" in resp["text"]
+    assert "different wallet" in resp["text"]
+    assert "Try again in a moment" not in resp["text"]
+
+
+def test_cap_hit_appends_honest_failure(monkeypatch):
+    """Codex r3 NIT — pin the landed=False branch (the 256-cap truncation
+    shape: append_task returns, but our task isn't in the stored list)."""
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(
+        api.task_store, "append_task",
+        lambda uid, task: {"tasks": [], "stored": 0, "dropped": 0})
+
+    resp = _send(_client(), "todo: water the office plants")
+    assert "scratch that" in resp["text"]
+    assert "-task cap" in resp["text"]
+    assert "Already handled" not in resp["text"]
 
 
 def test_bare_trigger_appends_nothing_added_line(monkeypatch):

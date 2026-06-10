@@ -204,6 +204,25 @@ def test_is_task_intent_handles_none():
     assert title == ""
 
 
+def test_is_task_intent_remind_me_tomorrow_is_not_a_trigger():
+    """Codex #98 r3 MINOR regression — 'remind me to' used to partial-
+    match inside 'remind me tomorrow' and create a card titled 'morrow'.
+    The \\b after 'to' kills it: 'to' runs straight into 'morrow' with no
+    word boundary."""
+    intent, title = triage.is_task_intent("remind me tomorrow")
+    assert intent is False
+    assert title == ""
+
+
+def test_is_task_intent_remind_me_to_x_tomorrow_still_works():
+    """The boundary must not break the legitimate shape where 'to' is its
+    own word and the time rides at the end."""
+    intent, title = triage.is_task_intent(
+        "remind me to bump max_tokens tomorrow")
+    assert intent is True
+    assert title == "bump max_tokens tomorrow"
+
+
 def test_is_task_intent_truncates_long_title():
     long_payload = "do this thing " * 50  # ~700 chars
     intent, title = triage.is_task_intent(f"track this: {long_payload}")

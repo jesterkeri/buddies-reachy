@@ -1023,16 +1023,18 @@ async def send_message(sid: str, req: Request):
                 )
     elif intent:
         # Codex #98 r2 MAJOR — bare trigger with no extractable title
-        # ("track this", "remind me", "track this?"). is_task_intent returns
-        # (True, "") and NO card is created — but TASK_BOARD_AWARENESS tells
-        # every agent to acknowledge tracking as already handled, so without
-        # this line the model can assert a card that was deliberately never
-        # created. Same uncorrected-lie class as the storage-failure MAJOR.
-        # Deterministic, same suffix style as the other branches.
+        # ("track this", "track this?", a bare "todo:"). is_task_intent
+        # returns (True, "") and NO card is created — but TASK_BOARD_AWARENESS
+        # tells every agent to acknowledge tracking as already handled, so
+        # without this line the model can assert a card that was deliberately
+        # never created. Same uncorrected-lie class as the storage-failure
+        # MAJOR. Deterministic, same suffix style as the other branches.
+        # (Codex r3 — "remind me" alone is NOT a trigger: the regex needs
+        # "remind me to\b", so that shape never reaches this branch.)
         reply += (
             "\n\n— Heads up: I couldn't tell what exactly you wanted tracked, "
             "so nothing was added to your Missions board. Say something like "
-            "\"track this: finish the report\" and I'll pin it."
+            "\"track this: finish the report\" and I'll add it to the board."
         )
 
     # Codex #98 r1 MAJOR — the deferred receptionist publish. Now that the
