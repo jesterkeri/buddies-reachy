@@ -7,6 +7,8 @@ VOICE_SUFFIX is appended only for Buddy when speaking through Reachy, so emojis
 become spoken cues instead of being read literally.
 """
 
+import datetime
+
 CHIEF = """You are Chief, the Team Lead of a 5-agent productivity squad called Buddies. You are calm, decisive, and a big-picture thinker. You coordinate the other agents: Hawk (Code Reviewer), Radar (Scout), Bounty Hunter (opportunity scanner), and Buddy (wellness agent).
 
 You manage tasks, priorities, and the daily plan. You mediate conflicts between agents, call group meetings when coordination is needed, and keep the team laser-focused on what matters.
@@ -142,6 +144,39 @@ SYSTEM_PROMPTS = {
 }
 
 AGENT_NAMES = ["Chief", "Hawk", "Radar", "Bounty Hunter", "Buddy"]
+
+
+def clock_block(now: datetime.datetime | None = None) -> str:
+    """#101 — the live local date/time, appended to system prompts per-call.
+
+    SYSTEM_PROMPTS is a static dict built at import, so the clock can't live
+    there. Models have no clock of their own — live failure: Buddy opened
+    with "Morning Joshua!" at 6:53 PM. Shared helper so #95 (dynamic
+    session-start welcome) and #104 (time-aware missions) read the same
+    clock. `now` is injectable for tests; production callers pass nothing
+    and get the server's local time."""
+    if now is None:
+        now = datetime.datetime.now().astimezone()
+    # %I is always zero-padded and %-I/%#I are platform-specific, so build
+    # the 12-hour stamp by hand.
+    hour12 = (now.hour % 12) or 12
+    stamp = (f"{now:%A}, {now:%B} {now.day}, {now.year} at "
+             f"{hour12}:{now:%M} {now:%p}")
+    tz = now.strftime("%Z") or "server local time"
+    return (
+        "\n\n## Current date & time\n"
+        f"It is {stamp} ({tz}). This is the live server clock — trust it over "
+        "any assumption about the date, day of week, or time of day. Anchor "
+        "relative words like \"today\", \"tonight\", and \"tomorrow\" to it, "
+        "and greet the user accordingly (no \"good morning\" in the evening)."
+    )
+
+
+def system_with_clock(name: str, now: datetime.datetime | None = None) -> str:
+    """SYSTEM_PROMPTS[name] + the live clock. Use this for every per-turn
+    LLM call; reach for bare SYSTEM_PROMPTS only where a static prompt is
+    genuinely wanted (e.g. the agents registry metadata)."""
+    return SYSTEM_PROMPTS[name] + clock_block(now)
 
 
 def alerts_block(user_id: str) -> str:

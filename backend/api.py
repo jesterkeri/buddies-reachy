@@ -27,7 +27,8 @@ import uvicorn
 
 from config import CORE_PORT, CONFIG_PORT, load_model_config
 from agents import AGENTS
-from agents.prompts import SYSTEM_PROMPTS, AGENT_NAMES, RELAY_TEMPLATE
+from agents.prompts import SYSTEM_PROMPTS, AGENT_NAMES, RELAY_TEMPLATE, \
+    system_with_clock
 from chat import timed_chat, ChatError
 import triage
 import triggers
@@ -816,8 +817,10 @@ async def send_message(sid: str, req: Request):
             channel.publish(target, "Team",
                             f"Reading {', '.join(surfaces)} to answer that.")
 
+        # #101 — system_with_clock, not bare SYSTEM_PROMPTS: agents have no
+        # clock of their own and greeted "Morning!" at 6:53 PM live.
         specialist_text, latency = await timed_chat(
-            cfg, augmented, system=SYSTEM_PROMPTS[target])
+            cfg, augmented, system=system_with_clock(target))
         receipts.record(target, cfg.model, "ok", latency, "chat")
         _set_state(target, "idle")
 
@@ -879,7 +882,7 @@ async def send_message(sid: str, req: Request):
                 reply, r_latency = await timed_chat(
                     buddy_cfg,
                     RELAY_TEMPLATE.format(agent=target, content=specialist_text),
-                    system=SYSTEM_PROMPTS["Buddy"], max_tokens=600)
+                    system=system_with_clock("Buddy"), max_tokens=600)
                 receipts.record("Buddy", buddy_cfg.model, "ok", r_latency, "relay")
                 _set_state("Buddy", "idle")
     except (ChatError, RuntimeError) as e:
@@ -1810,7 +1813,7 @@ async def _run_task_resume(
         # silently return empty content on reasoning models. Inherit the
         # default.
         text, latency = await timed_chat(
-            cfg, prompt, system=SYSTEM_PROMPTS[assignee])
+            cfg, prompt, system=system_with_clock(assignee))
         receipts.record(assignee, cfg.model, "ok", latency, "task_resume")
         decision_status, note = _parse_resume_status(text)
         work_entry = {

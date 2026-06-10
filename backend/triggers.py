@@ -12,7 +12,7 @@ import re
 
 import channel
 import receipts
-from agents.prompts import SYSTEM_PROMPTS
+from agents.prompts import system_with_clock
 from chat import timed_chat, ChatError
 
 _CRITICAL_RE = re.compile(r"\bCRITICAL\b", re.IGNORECASE)
@@ -32,7 +32,8 @@ async def evaluate(msg: dict, resolve_model) -> None:
                 "Reprioritize the team in 2 sentences: bump this to P0 and say who you're "
                 "putting on it."
             )
-            text, latency = await timed_chat(cfg, prompt, system=SYSTEM_PROMPTS["Chief"])
+            text, latency = await timed_chat(cfg, prompt,
+                                             system=system_with_clock("Chief"))
             receipts.record("Chief", cfg.model, "ok", latency, "trigger")
             # War-room keeps Chief's provenance (to="Team"), but the user-facing
             # announcement comes from Buddy so the chat stays user<->Buddy and

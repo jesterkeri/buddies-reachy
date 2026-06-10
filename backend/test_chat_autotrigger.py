@@ -204,3 +204,25 @@ def test_non_task_message_gets_no_suffix(monkeypatch):
 
     resp = _send(_client(), "how is everyone doing over there?")
     assert resp["text"] == _FAKE_LLM_TEXT
+
+
+def test_chat_system_prompt_carries_live_clock(monkeypatch):
+    """#101 wiring — the chat handler must call the specialist with
+    system_with_clock(), not the static SYSTEM_PROMPTS dict, so every turn
+    knows the current date/time."""
+    systems = []
+
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000):
+        systems.append(system)
+        return _FAKE_LLM_TEXT, 7
+
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
+
+    _send(_client(), "how is everyone doing over there?")
+    # The Step-3 routing classifier may run first and is deliberately
+    # clock-free; the agent call (the one carrying a Buddies persona) is
+    # what must know the time.
+    agent_systems = [s for s in systems if "productivity squad" in s]
+    assert agent_systems, f"no agent persona call captured: {systems}"
+    assert all("## Current date & time" in s for s in agent_systems)
