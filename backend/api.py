@@ -928,12 +928,38 @@ async def send_message(sid: str, req: Request):
                 channel.publish(
                     "Chief", "Team",
                     f"Tracked: \"{title}\" (assigned to {assignee}).")
+                # #98 — deterministic confirmation appended to the USER-FACING
+                # reply. The prompt block (TASK_BOARD_AWARENESS) reduces the
+                # chance the LLM offers "want me to add it?", but the LLM may
+                # still do it sometimes — so the backend appends the source-of-
+                # truth confirmation rather than trusting the model. Branch on
+                # whether the request named a time: if it did, add the honest
+                # "tracked, not scheduled" caveat (Buddies has no scheduler).
+                confirm = (
+                    f"\n\n— Done. \"{title}\" is on your Missions board "
+                    f"(assigned to {assignee})."
+                )
+                if triage.has_temporal_request(content):
+                    confirm += (
+                        " Heads up: I can track it there, but I can't ping you "
+                        "at a set time yet — Buddies doesn't have a scheduler — "
+                        "so keep an eye on the board."
+                    )
+                reply += confirm
             else:
                 channel.publish(
                     "Chief", "Team",
                     f"Couldn't track \"{title}\" — you have "
                     f"{task_store.MAX_TASKS_PER_ENTITY} tasks already. "
                     "Close one in the Tasks tab to make room.")
+                # #98 — same deterministic honesty on the failure path: tell the
+                # user in-chat it did NOT land, don't leave them thinking it did.
+                reply += (
+                    f"\n\n— Heads up: I couldn't add \"{title}\" to your "
+                    f"Missions board — you're at the "
+                    f"{task_store.MAX_TASKS_PER_ENTITY}-task cap. Close one in "
+                    "the Missions tab and ask again."
+                )
         except Exception as exc:
             print(f"[chief-auto-trigger] append_task failed: {exc}")
 

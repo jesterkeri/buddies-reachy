@@ -71,6 +71,31 @@ _TASK_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# #98 — temporal-request detector. SEPARATE from is_task_intent so task
+# detection and time detection stay independent (the task router doesn't
+# care about time; only the auto-trigger confirmation does). The point is
+# narrow: did the user name a SCHEDULED time we cannot honor (no scheduler
+# exists)? If so, the confirmation must say "tracked, not scheduled".
+# Word-boundary anchored so "today" doesn't match "todayish" etc.
+_WEEKDAY = r"(?:mon|tues|wednes|thurs|fri|satur|sun)day"
+_TEMPORAL_RE = re.compile(
+    r"\b("
+    r"tomorrow|today|tonight|yesterday|"
+    r"this (?:morning|afternoon|evening|week|month|weekend)|"
+    r"next (?:week|month|year|" + _WEEKDAY + r")|"
+    + _WEEKDAY + r"|"
+    r"in \d+ (?:second|minute|hour|day|week|month|year)s?|"
+    r"at \d{1,2}(?::\d{2})?\s*(?:am|pm)|"
+    r"at (?:noon|midnight)|"
+    r"by (?:tomorrow|today|tonight|noon|midnight|" + _WEEKDAY
+    + r"|\d{1,2}(?::\d{2})?\s*(?:am|pm))|"
+    r"on (?:" + _WEEKDAY + r")|"
+    r"every (?:day|week|month|morning|night|" + _WEEKDAY + r")|"
+    r"later|soon"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 def route(content: str) -> tuple[str, bool, bool]:
     """Return (agent, explicit, ambiguous).
@@ -145,6 +170,20 @@ def is_task_intent(content: str) -> tuple[bool, str]:
     # "track this" with nothing on either side returns an empty title,
     # which the caller should treat as no-op.
     return True, title[:160]
+
+
+def has_temporal_request(content: str) -> bool:
+    """#98 — True when the message names a specific time/day/recurrence
+    ("tomorrow", "Friday", "at 5pm", "in 2 hours", "every Monday").
+
+    Kept deliberately SEPARATE from is_task_intent: a task can be tracked
+    with or without a time, and only the confirmation wording branches on
+    this. The caller uses it to decide whether to add the honest
+    "I-can-track-but-not-schedule" caveat, since Buddies has no scheduler.
+    """
+    if not content:
+        return False
+    return bool(_TEMPORAL_RE.search(content))
 
 
 def build_fallback_prompt(content: str, agents: list[str] | None = None) -> str:

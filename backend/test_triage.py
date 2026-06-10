@@ -211,6 +211,70 @@ def test_is_task_intent_truncates_long_title():
     assert len(title) <= 160
 
 
+# --- #98 has_temporal_request (SEPARATE from is_task_intent) ---
+
+def test_temporal_false_for_plain_task():
+    """No time language → False. The clean auto-track + plain confirm path."""
+    assert triage.has_temporal_request(
+        "track this: review the new staking contract") is False
+
+
+def test_temporal_true_for_tomorrow():
+    assert triage.has_temporal_request(
+        "remind me to bump GLM-5 max_tokens tomorrow") is True
+
+
+def test_temporal_true_for_common_markers():
+    for msg in [
+        "do it today",
+        "ping me tonight",
+        "review it on Friday",
+        "let's sync next week",
+        "meeting at 5pm",
+        "call at 5:30pm",
+        "remind me at noon",
+        "in 2 hours",
+        "in 3 days",
+        "by Monday",
+        "by tomorrow",
+        "every morning",
+        "every Tuesday",
+        "circle back later",
+        "do this soon",
+    ]:
+        assert triage.has_temporal_request(msg) is True, msg
+
+
+def test_temporal_word_boundary_no_false_positive():
+    """Word-boundary anchored — 'todayish' / 'soonish' don't match, and a
+    plain sentence with no time stays False."""
+    assert triage.has_temporal_request("this is a todayish vibe") is False
+    assert triage.has_temporal_request(
+        "fix the reentrancy bug in the vault") is False
+
+
+def test_temporal_and_task_intent_are_independent():
+    """The two detectors don't interfere. A task with a time fires BOTH;
+    a task without a time fires only is_task_intent; a time without a task
+    fires only has_temporal_request."""
+    # task + time
+    intent, _ = triage.is_task_intent("remind me to deploy tomorrow")
+    assert intent is True
+    assert triage.has_temporal_request("remind me to deploy tomorrow") is True
+    # task, no time
+    intent, _ = triage.is_task_intent("track this: write the migration")
+    assert intent is True
+    assert triage.has_temporal_request("track this: write the migration") is False
+    # time, no task
+    intent, _ = triage.is_task_intent("what's the weather tomorrow?")
+    assert intent is False
+    assert triage.has_temporal_request("what's the weather tomorrow?") is True
+
+
+def test_temporal_handles_empty():
+    assert triage.has_temporal_request("") is False
+
+
 # --- LLM fallback helpers ---
 
 def test_build_fallback_prompt_lists_all_agents():
