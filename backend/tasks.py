@@ -332,9 +332,16 @@ def append_task(entity_id: str, task: dict) -> dict:
     """Read + append + write atomically. Used by Chief's auto-trigger
     when the message handler detects a task-creation intent. Holds the
     RLock through read + write so a concurrent write_tasks can't lose
-    the appended entry."""
+    the appended entry.
+
+    Codex awareness-r2 MAJOR — STRICT read: the swallowing read_tasks
+    turned a transient StorageError into [], and writing [] + [task]
+    landed a one-card version that shadows the whole board (reads are
+    newest-ts-wins). Raising instead routes to the auto-trigger's broad
+    except — "storage error... did NOT get tracked. Try again in a
+    moment" — which is exactly true for a transient sidecar blip."""
     with _lock:
-        current = read_tasks(entity_id)
+        current = _read_tasks_strict(entity_id)
         return write_tasks(entity_id, current + [task])
 
 
@@ -354,10 +361,14 @@ def append_task_dedup(entity_id: str, task: dict) -> dict:
     write_tasks shape; on a duplicate, nothing is written and the result
     carries "duplicate_of"/"duplicate_title"/"duplicate_status" describing
     the existing card. The RLock spans read + check + write so two
-    concurrent auto-triggers can't both pass the check."""
+    concurrent auto-triggers can't both pass the check. STRICT read for
+    the same reason as append_task (Codex awareness-r2 MAJOR): a swallowed
+    read failure here would both clobber the board with a one-card version
+    AND silently disarm the duplicate guard (the check would run
+    against [])."""
     key = normalize_title_for_dedup(task.get("title") or "")
     with _lock:
-        current = read_tasks(entity_id)
+        current = _read_tasks_strict(entity_id)
         if key:
             for existing in current:
                 if existing.get("status") in OPEN_STATUSES and \

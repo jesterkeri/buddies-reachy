@@ -255,6 +255,35 @@ def test_missions_block_neutralizes_fence_markers_in_titles(monkeypatch):
     assert block.count("END_UNTRUSTED_MISSION_DATA") == 1
 
 
+def test_append_read_failure_raises_instead_of_clobbering(monkeypatch):
+    """Codex awareness-r2 MAJOR — a transient StorageError during the
+    append-path read must RAISE, not swallow to []: writing [] + [task]
+    would land a one-card version that shadows the whole board (reads are
+    newest-ts-wins) and silently disarm the dedup guard."""
+    install_storage(monkeypatch)
+    task_store.write_tasks("alice", [_seed_task("task-keep", title="Keep me")])
+
+    real = task_store._matching_items
+    fail = {"on": True}
+
+    def flaky(entity_id):
+        if fail["on"]:
+            raise task_store.storage_client.StorageError("sidecar mid-restart")
+        return real(entity_id)
+    monkeypatch.setattr(task_store, "_matching_items", flaky)
+
+    with pytest.raises(task_store.storage_client.StorageError):
+        task_store.append_task_dedup(
+            "alice", _seed_task("task-new", title="Brand new"))
+    with pytest.raises(task_store.storage_client.StorageError):
+        task_store.append_task(
+            "alice", _seed_task("task-new2", title="Also new"))
+
+    # Sidecar back -> the board is intact, nothing was clobbered.
+    fail["on"] = False
+    assert [t["id"] for t in task_store.read_tasks("alice")] == ["task-keep"]
+
+
 def test_update_task_after_resume_appends_work_and_changes_status(monkeypatch):
     install_storage(monkeypatch)
     task_store.write_tasks("alice", [_seed_task("task-resume")])

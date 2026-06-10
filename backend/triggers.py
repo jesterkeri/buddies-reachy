@@ -25,11 +25,14 @@ from chat import timed_chat, ChatError
 # leading class lets the tag survive markdown bullets/headers/numbering
 # ("- **CRITICAL:** x", "1. CRITICAL: y"); the [*_]* after the tag accepts
 # emphasis closing before the colon ("**CRITICAL**: x", Codex r1 MINOR).
-# Accepted residuals (both prompt-forbidden / self-inflicted, noise-only):
+# Accepted residuals (all prompt-forbidden / self-inflicted, noise-only):
 # (a) a legend formatted as a line-leading definition ("CRITICAL: means
 # funds at risk"); (b) a user-authored board title starting "CRITICAL:"
 # that Hawk lists in line-leading form — the missions fence protects the
-# INPUT, but this regex runs on Hawk's OUTPUT (Codex r1 NIT).
+# INPUT, but this regex runs on Hawk's OUTPUT (Codex r1 NIT); (c) bare
+# lowercase identifier shapes like "_critical: ..." at line start (a
+# sliver on the pre-existing accepted breadth — bare "critical:" has
+# matched since the tag landed).
 _CRITICAL_RE = re.compile(r"(?m)^[\s>*#\d.\-_]*CRITICAL[*_]*\s*:", re.IGNORECASE)
 
 
