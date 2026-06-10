@@ -15,7 +15,18 @@ import receipts
 from agents.prompts import system_with_clock
 from chat import timed_chat, ChatError
 
-_CRITICAL_RE = re.compile(r"\bCRITICAL\b", re.IGNORECASE)
+# #102 — a structured line-leading "CRITICAL:" tag, not the bare word. Hawk's
+# prompt defines a severity scale, so ordinary output like "severity tag:
+# CRITICAL, HIGH, MEDIUM, or LOW" and "No CRITICAL issues found" tripped the
+# bare-word regex live and cascaded a false Chief P0 reprioritization. The
+# two intentional producers already emit the tag shape: Hawk's prompt now
+# instructs "CRITICAL: <issue>" for real findings only, and watch_loop's
+# count-only OSV message starts with "CRITICAL: N new advisories...". The
+# leading class lets the tag survive markdown bullets/headers/numbering
+# ("- **CRITICAL:** x", "1. CRITICAL: y"). Accepted residual: a legend
+# formatted as a line-leading definition ("CRITICAL: means funds at risk")
+# would still match — Hawk's prompt explicitly forbids that shape.
+_CRITICAL_RE = re.compile(r"(?m)^[\s>*#\d.\-]*CRITICAL\s*:", re.IGNORECASE)
 
 
 async def evaluate(msg: dict, resolve_model) -> None:
