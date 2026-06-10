@@ -22,6 +22,15 @@ class ChatError(Exception):
     pass
 
 
+# #103 — when a reasoning model spends the whole budget thinking, the API
+# returns empty content. One retry at a bigger budget usually recovers (live
+# failure: a short prompt like bare "track this" made GLM-5 reason past 2000
+# tokens and the user saw "(Buddy is unavailable: empty content)"). The floor
+# keeps tiny-budget callers (e.g. the 32-token triage classifier) from
+# retrying at a budget that's still all-reasoning.
+EMPTY_RETRY_MIN_TOKENS = 3000
+
+
 async def async_chat_once(
     cfg: ModelConfig,
     prompt: str,
@@ -32,8 +41,14 @@ async def async_chat_once(
                               # Fast instruct models return in <2s so this only
                               # matters in the GLM-only fallback.
     max_tokens: int = 2000,
+    retry_on_empty: bool = True,
 ) -> str:
-    """One chat completion against an agent's 0G provider. Returns reply text."""
+    """One chat completion against an agent's 0G provider. Returns reply text.
+
+    Empty content retries ONCE at max(max_tokens * 2, EMPTY_RETRY_MIN_TOKENS)
+    because the cause is budget-shaped (#103). Transport/HTTP errors and a
+    choiceless response raise immediately — retrying can't fix those, and the
+    OpenAI client's own `max_retries` stays 0 on purpose."""
     client = AsyncOpenAI(base_url=cfg.base_url, api_key=cfg.api_key,
                          timeout=timeout, max_retries=0)
     messages = []
@@ -41,34 +56,47 @@ async def async_chat_once(
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
 
-    try:
-        resp = await client.chat.completions.create(
-            model=cfg.model, messages=messages, max_tokens=max_tokens,
-        )
-    except APITimeoutError as e:
-        raise ChatError(f"{cfg.agent}: timeout (>{timeout}s)") from e
-    except APIConnectionError as e:
-        raise ChatError(f"{cfg.agent}: connection failure to {cfg.base_url}: {e}") from e
-    except APIStatusError as e:
-        body = (e.response.text if e.response is not None else "")[:300]
-        raise ChatError(f"{cfg.agent}: HTTP {e.status_code} — {body}") from e
+    async def attempt(budget: int) -> str:
+        try:
+            resp = await client.chat.completions.create(
+                model=cfg.model, messages=messages, max_tokens=budget,
+            )
+        except APITimeoutError as e:
+            raise ChatError(f"{cfg.agent}: timeout (>{timeout}s)") from e
+        except APIConnectionError as e:
+            raise ChatError(f"{cfg.agent}: connection failure to {cfg.base_url}: {e}") from e
+        except APIStatusError as e:
+            body = (e.response.text if e.response is not None else "")[:300]
+            raise ChatError(f"{cfg.agent}: HTTP {e.status_code} — {body}") from e
 
-    choices = getattr(resp, "choices", None) or []
-    if not choices:
-        raise ChatError(f"{cfg.agent}: response had no choices")
-    msg = getattr(choices[0], "message", None)
-    content = (getattr(msg, "content", None) or "").strip() if msg else ""
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            raise ChatError(f"{cfg.agent}: response had no choices")
+        msg = getattr(choices[0], "message", None)
+        return (getattr(msg, "content", None) or "").strip() if msg else ""
+
+    content = await attempt(max_tokens)
+    if not content and retry_on_empty:
+        retry_budget = max(max_tokens * 2, EMPTY_RETRY_MIN_TOKENS)
+        print(f"[chat] {cfg.agent}: empty content at max_tokens={max_tokens}, "
+              f"retrying once at {retry_budget} (#103)")
+        content = await attempt(retry_budget)
     if not content:
-        raise ChatError(f"{cfg.agent}: empty content (reasoning may have eaten max_tokens)")
+        raise ChatError(
+            f"{cfg.agent}: empty content (reasoning may have eaten max_tokens"
+            + (", even after a doubled-budget retry" if retry_on_empty else "")
+            + ")")
     return content
 
 
 async def timed_chat(cfg: ModelConfig, prompt: str, *, system: str | None = None,
-                     max_tokens: int = 2000, timeout: float = 90.0) -> tuple[str, int]:
+                     max_tokens: int = 2000, timeout: float = 90.0,
+                     retry_on_empty: bool = True) -> tuple[str, int]:
     """Like async_chat_once but also returns latency_ms (for the receipt trail).
     `timeout` is forwarded so callers (e.g. the Director precompute) can fail-fast
-    on a slow reasoning model and fall back to canned content."""
+    on a slow reasoning model and fall back to canned content. Latency covers
+    the empty-content retry too — the receipt should show what the turn cost."""
     start = time.monotonic()
     text = await async_chat_once(cfg, prompt, system=system, max_tokens=max_tokens,
-                                 timeout=timeout)
+                                 timeout=timeout, retry_on_empty=retry_on_empty)
     return text, int((time.monotonic() - start) * 1000)
