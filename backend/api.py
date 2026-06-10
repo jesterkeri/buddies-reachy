@@ -684,25 +684,39 @@ async def send_message(sid: str, req: Request):
     if ambiguous and len(content.strip()) >= triage.MIN_FALLBACK_CONTENT_CHARS:
         try:
             classifier_cfg = _model("Chief")
-            # Codex awareness-r1 MAJOR — retry_on_empty=False: in GLM-only
-            # mode a 32-token budget on a reasoning model is empty near-
-            # certainly, and the #103 retry would turn every ambiguous turn
-            # into a failed attempt + a ~30s paid 3000-token reasoning call
-            # before the main chat call even starts. The failure mode this
-            # protects IS the designed default (fall to receptionist), and
-            # fail-fast on latency-sensitive paths is the precedent
-            # (Director's 8s precompute). If LLM routing on reasoning models
-            # is wanted later, give it its own deliberate latency budget.
-            choice_text, _ = await timed_chat(
+            # #105 — deliberate routing budget (the Codex awareness-r1
+            # carve-out, now exercised). At max_tokens=32 a reasoning model
+            # returns empty near-certainly, so in GLM-only mode the LLM
+            # router NEVER worked: every ambiguous turn fell to Buddy, who
+            # then offered handoffs it can't perform ("want me to nudge
+            # Radar?"). Joshua's product call (smoke section 6): Chief
+            # routes by question type — Buddy is voice + wellness, not the
+            # router. 2000 tokens lets GLM-5 reason and still emit the
+            # one-word choice; the #103 empty-retry rides as a safety net
+            # (a deliberate decision now, not a hidden rider on a tiny
+            # budget). Accepted cost: ~20-30s on ambiguous turns.
+            choice_text, c_latency = await timed_chat(
                 classifier_cfg,
                 triage.build_fallback_prompt(content),
                 system=("You are a routing classifier. Output ONLY one of: "
                         + ", ".join(AGENT_NAMES) + "."),
-                max_tokens=32, retry_on_empty=False)
+                max_tokens=2000)
+            # At a real reasoning budget this call costs real money — it
+            # belongs on the ledger. (No receipt on the except path: a
+            # config error costs nothing and a transport error's spend is
+            # unknowable.)
+            receipts.record("Chief", classifier_cfg.model, "ok", c_latency,
+                            "triage")
             picked = triage.parse_fallback_choice(choice_text)
             if picked and picked != "Buddy":
                 target = picked
-                # Still not explicit -> Buddy will relay.
+                # War-room provenance — Chief IS the router; make the
+                # decision visible so routing reads as "Chief alerted the
+                # right agent", not silent magic.
+                channel.publish("Chief", "Team",
+                                f"This one's {picked}'s lane — routing it over.")
+                # Still not explicit -> same-model passthrough attributes
+                # the bubble to the specialist (#97).
         except Exception:
             pass  # fall through to Buddy default
     call_agent, call_kind = target, "chat"

@@ -246,17 +246,16 @@ def test_non_task_message_gets_no_suffix(monkeypatch):
     assert resp["text"] == _FAKE_LLM_TEXT
 
 
-def test_classifier_call_opts_out_of_empty_retry(monkeypatch):
-    """Codex awareness-r1 MAJOR — the Step-3 routing classifier must pass
-    retry_on_empty=False: in GLM-only mode its 32-token budget returns
-    empty near-certainly, and the #103 retry would add a ~30s paid
-    3000-token reasoning call to every ambiguous turn before the main chat
-    call even starts. Falling to Buddy IS the designed default."""
+def test_classifier_gets_deliberate_routing_budget(monkeypatch):
+    """#105 — the Step-3 classifier runs at a REAL budget (2000 tokens, so
+    a reasoning model can think and still emit the choice) with the #103
+    retry as a deliberate safety net. The 32-token fail-fast era is over:
+    Joshua's product call is that Chief routes by question type."""
     calls = []
 
     async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
                               retry_on_empty=True):
-        calls.append({"max_tokens": max_tokens,
+        calls.append({"system": system, "max_tokens": max_tokens,
                       "retry_on_empty": retry_on_empty})
         return _FAKE_LLM_TEXT, 7
 
@@ -264,13 +263,59 @@ def test_classifier_call_opts_out_of_empty_retry(monkeypatch):
     monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
 
     _send(_client(), "how is everyone doing over there?")
-    classifier_calls = [c for c in calls if c["max_tokens"] == 32]
+    classifier_calls = [c for c in calls if "routing classifier" in c["system"]]
     assert classifier_calls, "expected the Step-3 classifier to run"
-    assert all(c["retry_on_empty"] is False for c in classifier_calls)
-    # The persona call keeps the retry default — only the classifier
-    # fail-fasts.
-    persona_calls = [c for c in calls if c["max_tokens"] != 32]
-    assert persona_calls and all(c["retry_on_empty"] for c in persona_calls)
+    assert all(c["max_tokens"] == 2000 for c in classifier_calls)
+    assert all(c["retry_on_empty"] is True for c in classifier_calls)
+
+
+def test_classifier_routes_ambiguous_turn_to_specialist(monkeypatch):
+    """#105 — a working classifier actually routes: the bubble is
+    attributed to the specialist (same-model passthrough, #97), Chief
+    drops a war-room routing note (the router is visible, not silent
+    magic), and the triage call lands on the receipts ledger."""
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
+        if "routing classifier" in system:
+            return "Radar", 5
+        return _FAKE_LLM_TEXT, 7
+
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
+
+    resp = _send(
+        _client(),
+        "did anything important change in the latest ethers release?")
+    assert resp["routedTo"] == "Radar"
+    assert resp["actualAgent"] == "Radar"
+    notes = [m for m in channel.recent(200)
+             if m.get("from") == "Chief"
+             and "Radar's lane" in (m.get("content") or "")]
+    assert notes, "Chief routing provenance missing from the war room"
+    import receipts
+    triage_receipts = [r for r in receipts.recent(50)
+                       if r.get("kind") == "triage"
+                       and r.get("agent") == "Chief"]
+    assert triage_receipts, "triage call missing from the receipts ledger"
+
+
+def test_classifier_failure_still_falls_back_to_buddy(monkeypatch):
+    """#105 — the Buddy fallback survives: a classifier that errors keeps
+    the turn alive on the receptionist default."""
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
+        if "routing classifier" in system:
+            raise RuntimeError("classifier exploded")
+        return _FAKE_LLM_TEXT, 7
+
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
+
+    resp = _send(
+        _client(),
+        "did anything important change in the latest ethers release?")
+    assert resp["routedTo"] == "Buddy"
+    assert resp["text"] == _FAKE_LLM_TEXT
 
 
 def test_missions_block_injected_into_prompt(monkeypatch):
