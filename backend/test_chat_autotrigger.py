@@ -80,7 +80,7 @@ def test_tracked_task_suffix_in_response_and_channel(monkeypatch):
     channel copy under the SAME rid — the deferred-publish contract."""
     _patch_llm(monkeypatch)
     monkeypatch.setattr(
-        api.task_store, "append_task",
+        api.task_store, "append_task_dedup",
         lambda uid, task: {"tasks": [task], "stored": 1, "dropped": 0})
 
     resp = _send(_client(), "todo: bump GLM-5 max_tokens tomorrow")
@@ -106,7 +106,7 @@ def test_tracked_task_without_time_has_no_scheduler_caveat(monkeypatch):
     """No time named -> clean confirm, no caveat."""
     _patch_llm(monkeypatch)
     monkeypatch.setattr(
-        api.task_store, "append_task",
+        api.task_store, "append_task_dedup",
         lambda uid, task: {"tasks": [task], "stored": 1, "dropped": 0})
 
     resp = _send(_client(), "todo: review the staking contract")
@@ -127,7 +127,7 @@ def test_storage_failure_appends_scratch_that(monkeypatch):
 
     def boom(uid, task):
         raise RuntimeError("sidecar exploded")
-    monkeypatch.setattr(api.task_store, "append_task", boom)
+    monkeypatch.setattr(api.task_store, "append_task_dedup", boom)
 
     resp = _send(_client(), "todo: water the office plants")
     assert "scratch that" in resp["text"]
@@ -145,7 +145,7 @@ def test_memory_locked_gets_tailored_copy(monkeypatch):
 
     def locked(uid, task):
         raise MemoryLocked("alice")
-    monkeypatch.setattr(api.task_store, "append_task", locked)
+    monkeypatch.setattr(api.task_store, "append_task_dedup", locked)
 
     resp = _send(_client(), "todo: review the staking contract")
     assert "memory is locked" in resp["text"]
@@ -160,7 +160,7 @@ def test_wrong_key_gets_tailored_copy(monkeypatch):
 
     def sealed(uid, task):
         raise WrongKey("AES-GCM tag mismatch")
-    monkeypatch.setattr(api.task_store, "append_task", sealed)
+    monkeypatch.setattr(api.task_store, "append_task_dedup", sealed)
 
     resp = _send(_client(), "todo: water the office plants")
     assert "did NOT get tracked" in resp["text"]
@@ -173,13 +173,52 @@ def test_cap_hit_appends_honest_failure(monkeypatch):
     shape: append_task returns, but our task isn't in the stored list)."""
     _patch_llm(monkeypatch)
     monkeypatch.setattr(
-        api.task_store, "append_task",
+        api.task_store, "append_task_dedup",
         lambda uid, task: {"tasks": [], "stored": 0, "dropped": 0})
 
     resp = _send(_client(), "todo: water the office plants")
     assert "scratch that" in resp["text"]
     assert "-task cap" in resp["text"]
     assert "Already handled" not in resp["text"]
+
+
+def test_duplicate_open_title_says_already_on_it(monkeypatch):
+    """#100 — an open card with the same normalized title: the store writes
+    nothing and the deterministic suffix says the ORIGINAL card is still
+    open, instead of 'Already handled' implying a new card was created."""
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(
+        api.task_store, "append_task_dedup",
+        lambda uid, task: {"tasks": [], "stored": 0, "dropped": 0,
+                           "duplicate_of": "task-original",
+                           "duplicate_title": "water the office plants",
+                           "duplicate_status": "todo"})
+
+    resp = _send(_client(), "todo: water the office plants")
+    assert "Already on it" in resp["text"]
+    assert "didn't add a duplicate card" in resp["text"]
+    assert "Already handled" not in resp["text"]
+    assert "scratch that" not in resp["text"]
+    # The deferred channel copy carries the same finalized text.
+    published = [m for m in channel.recent(200)
+                 if m.get("id") == resp["responseId"]]
+    assert published and published[0]["content"] == resp["text"]
+
+
+def test_duplicate_with_temporal_request_repeats_caveat(monkeypatch):
+    """#100 + #98 — duplicate AND a named time: still honest about the
+    missing scheduler (the existing card can't ping them either)."""
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(
+        api.task_store, "append_task_dedup",
+        lambda uid, task: {"tasks": [], "stored": 0, "dropped": 0,
+                           "duplicate_of": "task-original",
+                           "duplicate_title": "water the office plants",
+                           "duplicate_status": "todo"})
+
+    resp = _send(_client(), "todo: water the office plants tomorrow")
+    assert "didn't add a duplicate card" in resp["text"]
+    assert "can't ping you at a set time" in resp["text"]
 
 
 def test_bare_trigger_appends_nothing_added_line(monkeypatch):
@@ -190,7 +229,7 @@ def test_bare_trigger_appends_nothing_added_line(monkeypatch):
 
     calls = []
     monkeypatch.setattr(
-        api.task_store, "append_task",
+        api.task_store, "append_task_dedup",
         lambda uid, task: calls.append(task) or {"tasks": [task]})
 
     resp = _send(_client(), "track this")

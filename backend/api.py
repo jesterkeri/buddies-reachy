@@ -934,8 +934,11 @@ async def send_message(sid: str, req: Request):
         # branch and falsely append "did NOT get tracked" after the task
         # landed. The landed/cap branches live in `else`.
         try:
+            # #100 — dedup variant: an open card with the same normalized
+            # title means no write happens and the result describes the
+            # existing card instead.
             result = await asyncio.to_thread(
-                task_store.append_task, session["userId"], task)
+                task_store.append_task_dedup, session["userId"], task)
         except (MemoryLocked, WrongKey) as exc:
             # Codex #98 r2 MINOR — these two get tailored copy because "try
             # again in a moment" can never be true for either: a locked store
@@ -977,13 +980,35 @@ async def send_message(sid: str, req: Request):
                 "tracked. Try again in a moment."
             )
         else:
-            # Bundle 4 v1.1 — inspect the return. write_tasks normalizes via
-            # `raw_list[:MAX_TASKS_PER_ENTITY]`, so an append past the 256
-            # cap silently truncates from the tail (our new task). Publishing
-            # "Tracked: ..." in that case would lie to the user.
-            landed = any(t.get("id") == task["id"]
-                         for t in (result.get("tasks") or []))
-            if landed:
+            # #100 — duplicate: an open card with this exact normalized title
+            # already exists, so the store deliberately wrote nothing. Same
+            # deterministic-honesty contract as the other branches: the
+            # prompt block may make the LLM say "added!", so the suffix must
+            # state what actually happened (nothing created, original card
+            # still open).
+            if result.get("duplicate_of"):
+                dup_title = result.get("duplicate_title") or title
+                channel.publish(
+                    "Chief", "Team",
+                    f"Skipped a duplicate: \"{dup_title}\" is already open "
+                    "on the board.")
+                reply += (
+                    f"\n\n— Already on it: \"{dup_title}\" has been on your "
+                    "Missions board since earlier (still open), so I didn't "
+                    "add a duplicate card."
+                )
+                if triage.has_temporal_request(content):
+                    reply += (
+                        " Same heads up as before — I can't ping you at a "
+                        "set time (Buddies has no scheduler), so keep an eye "
+                        "on the board."
+                    )
+            # Bundle 4 v1.1 — inspect the return. write_tasks normalizes
+            # via `raw_list[:MAX_TASKS_PER_ENTITY]`, so an append past the
+            # 256 cap silently truncates from the tail (our new task).
+            # Publishing "Tracked: ..." in that case would lie to the user.
+            elif any(t.get("id") == task["id"]
+                     for t in (result.get("tasks") or [])):
                 channel.publish(
                     "Chief", "Team",
                     f"Tracked: \"{title}\" (assigned to {assignee}).")

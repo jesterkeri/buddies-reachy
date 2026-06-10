@@ -116,6 +116,63 @@ def test_fenced_task_for_prompt_strips_embedded_markers(monkeypatch):
     assert block.count("END_UNTRUSTED_TASK_DATA") == 1
 
 
+# ── #100 — append_task_dedup ──
+
+def test_dedup_skips_same_open_title(monkeypatch):
+    install_storage(monkeypatch)
+    task_store.write_tasks(
+        "alice", [_seed_task("task-orig", title="Review the staking contract")])
+    result = task_store.append_task_dedup(
+        "alice", _seed_task("task-dup", title="review the  staking contract."))
+    assert result["duplicate_of"] == "task-orig"
+    assert result["duplicate_title"] == "Review the staking contract"
+    assert result["stored"] == 0
+    # Nothing written — the board still has exactly the original card.
+    assert [t["id"] for t in task_store.read_tasks("alice")] == ["task-orig"]
+
+
+def test_dedup_normalization_variants_collide():
+    norm = task_store.normalize_title_for_dedup
+    assert norm("Review the staking contract.") == \
+        norm("review  the staking contract")
+    assert norm("Bump GLM-5 max_tokens!!") == norm("bump glm-5 max_tokens")
+    # Different titles stay distinct — dedup is exact-match, not fuzzy.
+    assert norm("review the staking contract") != \
+        norm("review the staking contracts")
+
+
+def test_done_task_does_not_block_retracking(monkeypatch):
+    install_storage(monkeypatch)
+    task_store.write_tasks(
+        "alice", [_seed_task("task-done", title="Water the plants",
+                             status="done")])
+    result = task_store.append_task_dedup(
+        "alice", _seed_task("task-again", title="water the plants"))
+    assert "duplicate_of" not in result
+    assert {t["id"] for t in task_store.read_tasks("alice")} == \
+        {"task-done", "task-again"}
+
+
+def test_dedup_appends_when_no_match(monkeypatch):
+    install_storage(monkeypatch)
+    task_store.write_tasks("alice", [_seed_task("task-a", title="First")])
+    result = task_store.append_task_dedup(
+        "alice", _seed_task("task-b", title="Second"))
+    assert "duplicate_of" not in result
+    assert result["stored"] == 2
+
+
+def test_dedup_empty_title_never_matches(monkeypatch):
+    """A task whose title normalizes to "" must not collide with another
+    empty-normalized title (defensive — the auto-trigger never sends one,
+    but write_tasks would just drop it; the dedup check shouldn't fire)."""
+    install_storage(monkeypatch)
+    task_store.write_tasks("alice", [_seed_task("task-dots", title="...")])
+    result = task_store.append_task_dedup(
+        "alice", _seed_task("task-more-dots", title="!!!"))
+    assert "duplicate_of" not in result
+
+
 def test_update_task_after_resume_appends_work_and_changes_status(monkeypatch):
     install_storage(monkeypatch)
     task_store.write_tasks("alice", [_seed_task("task-resume")])

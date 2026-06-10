@@ -45,6 +45,11 @@ MAX_AGENT_NAME_LEN = 64
 _ALLOWED_STATUS = frozenset({"todo", "in_progress", "review", "done"})
 _ALLOWED_PRIORITY = frozenset({"P0", "P1", "P2", "P3"})
 
+# #100 — "open" for dedup purposes: everything the user hasn't closed.
+# A done task with the same title does NOT block re-adding (finishing
+# "review the staking contract" and tracking it again later is legitimate).
+OPEN_STATUSES = frozenset({"todo", "in_progress", "review"})
+
 # RLock so update_task_after_resume can call into write_tasks while it
 # still holds the read+mutate lock without deadlocking.
 _lock = threading.RLock()
@@ -319,6 +324,39 @@ def append_task(entity_id: str, task: dict) -> dict:
     the appended entry."""
     with _lock:
         current = read_tasks(entity_id)
+        return write_tasks(entity_id, current + [task])
+
+
+def normalize_title_for_dedup(title: str) -> str:
+    """#100 — exact-match dedup key: casefold + collapse whitespace + strip
+    trailing punctuation, so "Review the staking contract." and "review
+    the  staking contract" collide. Deliberately NOT fuzzy — near-duplicate
+    detection is a judgement call the user should make, not the backend."""
+    collapsed = " ".join((title or "").split())
+    return collapsed.rstrip(".!?,;:").casefold()
+
+
+def append_task_dedup(entity_id: str, task: dict) -> dict:
+    """append_task, but a no-op when an OPEN task already has the same
+    normalized title (#100 — re-asking "track this: review the staking
+    contract" across smoke passes stacked 3x duplicate cards). Returns the
+    write_tasks shape; on a duplicate, nothing is written and the result
+    carries "duplicate_of"/"duplicate_title"/"duplicate_status" describing
+    the existing card. The RLock spans read + check + write so two
+    concurrent auto-triggers can't both pass the check."""
+    key = normalize_title_for_dedup(task.get("title") or "")
+    with _lock:
+        current = read_tasks(entity_id)
+        if key:
+            for existing in current:
+                if existing.get("status") in OPEN_STATUSES and \
+                        normalize_title_for_dedup(existing.get("title") or "") == key:
+                    return {
+                        "tasks": current, "stored": 0, "dropped": 0,
+                        "duplicate_of": existing["id"],
+                        "duplicate_title": existing["title"],
+                        "duplicate_status": existing["status"],
+                    }
         return write_tasks(entity_id, current + [task])
 
 
