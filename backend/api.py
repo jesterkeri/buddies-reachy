@@ -684,12 +684,21 @@ async def send_message(sid: str, req: Request):
     if ambiguous and len(content.strip()) >= triage.MIN_FALLBACK_CONTENT_CHARS:
         try:
             classifier_cfg = _model("Chief")
+            # Codex awareness-r1 MAJOR — retry_on_empty=False: in GLM-only
+            # mode a 32-token budget on a reasoning model is empty near-
+            # certainly, and the #103 retry would turn every ambiguous turn
+            # into a failed attempt + a ~30s paid 3000-token reasoning call
+            # before the main chat call even starts. The failure mode this
+            # protects IS the designed default (fall to receptionist), and
+            # fail-fast on latency-sensitive paths is the precedent
+            # (Director's 8s precompute). If LLM routing on reasoning models
+            # is wanted later, give it its own deliberate latency budget.
             choice_text, _ = await timed_chat(
                 classifier_cfg,
                 triage.build_fallback_prompt(content),
                 system=("You are a routing classifier. Output ONLY one of: "
                         + ", ".join(AGENT_NAMES) + "."),
-                max_tokens=32)
+                max_tokens=32, retry_on_empty=False)
             picked = triage.parse_fallback_choice(choice_text)
             if picked and picked != "Buddy":
                 target = picked
@@ -1012,11 +1021,14 @@ async def send_message(sid: str, req: Request):
                     "Missions board since earlier (still open), so I didn't "
                     "add a duplicate card."
                 )
+                # Codex r1 NIT — no "Same heads up as before": the original
+                # tracking may not have named a time, so there may have been
+                # no earlier heads-up to refer to.
                 if triage.has_temporal_request(content):
                     reply += (
-                        " Same heads up as before — I can't ping you at a "
-                        "set time (Buddies has no scheduler), so keep an eye "
-                        "on the board."
+                        " Heads up though — I can't ping you at a set time "
+                        "(Buddies has no scheduler), so keep an eye on the "
+                        "board."
                     )
             # Bundle 4 v1.1 — inspect the return. write_tasks normalizes
             # via `raw_list[:MAX_TASKS_PER_ENTITY]`, so an append past the

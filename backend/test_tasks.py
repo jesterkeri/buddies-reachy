@@ -175,9 +175,31 @@ def test_dedup_empty_title_never_matches(monkeypatch):
 
 # ── #99 — missions_block ──
 
-def test_missions_block_empty_board_returns_empty_string(monkeypatch):
+def test_missions_block_empty_board_renders_zero_open(monkeypatch):
+    """Codex r1 MINOR — a successfully-read empty board renders a one-line
+    "0 open" block (so agents can say "it's empty" with confidence); only
+    an UNREADABLE store produces no block at all."""
     install_storage(monkeypatch)
-    assert task_store.missions_block("alice") == ""
+    block = task_store.missions_block("alice")
+    assert "0 open" in block
+    assert "currently empty" in block
+    assert "BEGIN_UNTRUSTED_MISSION_DATA" not in block  # no data to fence
+
+
+def test_missions_block_unreadable_store_raises(monkeypatch):
+    """Codex r1 MINOR — empty vs unreadable must differ: a StorageError
+    propagates (api skips the block entirely = "unreadable this turn")
+    instead of being swallowed into a confident "0 open"."""
+    install_storage(monkeypatch)
+
+    def boom(entity_id):
+        raise task_store.storage_client.StorageError("sidecar down")
+    monkeypatch.setattr(task_store, "_matching_items", boom)
+
+    with pytest.raises(task_store.storage_client.StorageError):
+        task_store.missions_block("alice")
+    # read_tasks keeps its swallowing contract for every other caller.
+    assert task_store.read_tasks("alice") == []
 
 
 def test_missions_block_lists_open_excludes_done(monkeypatch):
@@ -195,11 +217,13 @@ def test_missions_block_lists_open_excludes_done(monkeypatch):
     assert "1 open" in block
 
 
-def test_missions_block_all_done_returns_empty_string(monkeypatch):
+def test_missions_block_all_done_renders_zero_open(monkeypatch):
     install_storage(monkeypatch)
     task_store.write_tasks(
         "alice", [_seed_task("t-done", title="Finished", status="done")])
-    assert task_store.missions_block("alice") == ""
+    block = task_store.missions_block("alice")
+    assert "0 open" in block
+    assert "Finished" not in block
 
 
 def test_missions_block_caps_and_reports_overflow(monkeypatch):

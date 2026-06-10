@@ -33,6 +33,9 @@ import triggers
     "CRITICAL: reentrancy in withdraw()",
     "critical: lowercase tag still pages",
     "- **CRITICAL:** unchecked external call",
+    # Codex r1 MINOR — emphasis closing BEFORE the colon is just as common.
+    "**CRITICAL**: reentrancy in withdraw()",
+    "__CRITICAL__: unchecked delegatecall",
     "## CRITICAL: storage collision",
     "> CRITICAL : spacing before the colon",
     "1. CRITICAL: integer overflow in mint()",

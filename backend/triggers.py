@@ -23,10 +23,14 @@ from chat import timed_chat, ChatError
 # instructs "CRITICAL: <issue>" for real findings only, and watch_loop's
 # count-only OSV message starts with "CRITICAL: N new advisories...". The
 # leading class lets the tag survive markdown bullets/headers/numbering
-# ("- **CRITICAL:** x", "1. CRITICAL: y"). Accepted residual: a legend
-# formatted as a line-leading definition ("CRITICAL: means funds at risk")
-# would still match — Hawk's prompt explicitly forbids that shape.
-_CRITICAL_RE = re.compile(r"(?m)^[\s>*#\d.\-]*CRITICAL\s*:", re.IGNORECASE)
+# ("- **CRITICAL:** x", "1. CRITICAL: y"); the [*_]* after the tag accepts
+# emphasis closing before the colon ("**CRITICAL**: x", Codex r1 MINOR).
+# Accepted residuals (both prompt-forbidden / self-inflicted, noise-only):
+# (a) a legend formatted as a line-leading definition ("CRITICAL: means
+# funds at risk"); (b) a user-authored board title starting "CRITICAL:"
+# that Hawk lists in line-leading form — the missions fence protects the
+# INPUT, but this regex runs on Hawk's OUTPUT (Codex r1 NIT).
+_CRITICAL_RE = re.compile(r"(?m)^[\s>*#\d.\-_]*CRITICAL[*_]*\s*:", re.IGNORECASE)
 
 
 async def evaluate(msg: dict, resolve_model) -> None:

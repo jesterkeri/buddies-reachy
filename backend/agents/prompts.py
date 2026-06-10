@@ -112,8 +112,10 @@ managed by Chief. It is real and working.
 
 When a CURRENT MISSIONS BOARD block appears in the prompt, that IS the live
 board — answer questions about tracked work from it (titles, status,
-assignees) instead of guessing. If no block is present, the board is empty
-or unreadable this turn: say so plainly rather than inventing cards.
+assignees) instead of guessing. A block saying "0 open" means the board is
+genuinely empty — say so with confidence. If NO missions block appears at
+all, the board was unreadable this turn — say that plainly rather than
+guessing either way or inventing cards.
 
 Auto-tracking fires ONLY on these phrasings, and only when the message names
 the thing to track: "track this/that/it ...", "add this to my tasks/todo/

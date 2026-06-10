@@ -48,7 +48,10 @@ _ALLOWED_PRIORITY = frozenset({"P0", "P1", "P2", "P3"})
 # #100 — "open" for dedup purposes: everything the user hasn't closed.
 # A done task with the same title does NOT block re-adding (finishing
 # "review the staking contract" and tracking it again later is legitimate).
-OPEN_STATUSES = frozenset({"todo", "in_progress", "review"})
+# Derived, not listed (Codex r1 NIT): a hypothetical future status (e.g.
+# "blocked") should default to OPEN — a literal set would silently treat it
+# as closed and let duplicates through.
+OPEN_STATUSES = _ALLOWED_STATUS - frozenset({"done"})
 
 # RLock so update_task_after_resume can call into write_tasks while it
 # still holds the read+mutate lock without deadlocking.
@@ -258,13 +261,13 @@ def _decrypt_tasks(entity_id: str, root_hash: str) -> list[dict] | None:
     return normalize_task_list(data["tasks"])
 
 
-def read_tasks(entity_id: str) -> list[dict]:
-    """Newest stored list, or empty when missing/unreadable."""
+def _read_tasks_strict(entity_id: str) -> list[dict]:
+    """Newest stored list; raises StorageError (and MemoryLocked/WrongKey
+    via _decrypt_tasks) instead of swallowing. Callers that must tell
+    "empty" apart from "could not read" — missions_block (#99, Codex r1
+    MINOR) — use this; everything else takes read_tasks below."""
     _validate_id(entity_id, kind="user_id")
-    try:
-        matches = _matching_items(entity_id)
-    except storage_client.StorageError:
-        return []
+    matches = _matching_items(entity_id)
     matches.sort(key=lambda item: int(item.get("ts") or 0), reverse=True)
     if not matches:
         return []
@@ -273,6 +276,14 @@ def read_tasks(entity_id: str) -> list[dict]:
         return []
     tasks = _decrypt_tasks(entity_id, root_hash)
     return tasks or []
+
+
+def read_tasks(entity_id: str) -> list[dict]:
+    """Newest stored list, or empty when missing/unreadable."""
+    try:
+        return _read_tasks_strict(entity_id)
+    except storage_client.StorageError:
+        return []
 
 
 def write_tasks(entity_id: str, raw_list: Any) -> dict:
@@ -493,14 +504,24 @@ def missions_block(entity_id: str, *, max_tasks: int = 12) -> str:
     """#99 — compact open-missions context for every chat prompt (mirrors
     alerts.alerts_block). Callers read this FRESH each turn: the board
     changes mid-session (auto-trigger, frontend edits), so a session-start
-    cache would lie within minutes. Returns "" when nothing is open.
+    cache would lie within minutes.
 
     Raises MemoryLocked/StorageError straight through — the api call site
-    wraps and skips the block, the chat must never break on side context."""
-    open_tasks = [t for t in read_tasks(entity_id)
+    wraps and skips the block, the chat must never break on side context.
+    Codex r1 MINOR — empty and unreadable must render DIFFERENTLY (the
+    encryption_errors.py principle: empty always means "decrypted to
+    empty", never "could not decrypt"): a successfully-read empty board
+    returns a one-line 0-open block so agents can say "it's empty" with
+    confidence; absence of any block means this raised and the store was
+    unreadable this turn. Hence _read_tasks_strict, NOT read_tasks — the
+    latter swallows StorageError into [], which would render an unreadable
+    store as a confident "empty"."""
+    open_tasks = [t for t in _read_tasks_strict(entity_id)
                   if t.get("status") in OPEN_STATUSES]
     if not open_tasks:
-        return ""
+        return ("CURRENT MISSIONS BOARD (REAL — the user's live task "
+                "tracker; 0 open). The board is currently empty — no open "
+                "missions.")
     open_tasks.sort(key=lambda t: int(t.get("updatedAt") or 0), reverse=True)
     shown = open_tasks[:max_tasks]
     lines = []

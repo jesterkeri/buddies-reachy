@@ -26,8 +26,11 @@ class ChatError(Exception):
 # returns empty content. One retry at a bigger budget usually recovers (live
 # failure: a short prompt like bare "track this" made GLM-5 reason past 2000
 # tokens and the user saw "(Buddy is unavailable: empty content)"). The floor
-# keeps tiny-budget callers (e.g. the 32-token triage classifier) from
-# retrying at a budget that's still all-reasoning.
+# keeps mid-size-budget callers (e.g. the 600-token Buddy relay) from
+# retrying at a budget that's still all-reasoning. Latency-sensitive callers
+# where the failure fallback is acceptable should pass retry_on_empty=False
+# instead (the 32-token triage classifier does — its empty-content fallback
+# IS the designed default, fall to Buddy).
 EMPTY_RETRY_MIN_TOKENS = 3000
 
 

@@ -68,7 +68,8 @@ def _send(client: TestClient, content: str) -> dict:
 
 
 def _patch_llm(monkeypatch) -> None:
-    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000):
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
         return _FAKE_LLM_TEXT, 7
     monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
     monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
@@ -245,12 +246,40 @@ def test_non_task_message_gets_no_suffix(monkeypatch):
     assert resp["text"] == _FAKE_LLM_TEXT
 
 
+def test_classifier_call_opts_out_of_empty_retry(monkeypatch):
+    """Codex awareness-r1 MAJOR — the Step-3 routing classifier must pass
+    retry_on_empty=False: in GLM-only mode its 32-token budget returns
+    empty near-certainly, and the #103 retry would add a ~30s paid
+    3000-token reasoning call to every ambiguous turn before the main chat
+    call even starts. Falling to Buddy IS the designed default."""
+    calls = []
+
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
+        calls.append({"max_tokens": max_tokens,
+                      "retry_on_empty": retry_on_empty})
+        return _FAKE_LLM_TEXT, 7
+
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
+
+    _send(_client(), "how is everyone doing over there?")
+    classifier_calls = [c for c in calls if c["max_tokens"] == 32]
+    assert classifier_calls, "expected the Step-3 classifier to run"
+    assert all(c["retry_on_empty"] is False for c in classifier_calls)
+    # The persona call keeps the retry default — only the classifier
+    # fail-fasts.
+    persona_calls = [c for c in calls if c["max_tokens"] != 32]
+    assert persona_calls and all(c["retry_on_empty"] for c in persona_calls)
+
+
 def test_missions_block_injected_into_prompt(monkeypatch):
     """#99 wiring — the chat handler prepends the live missions block to the
     user prompt for EVERY agent, read fresh each turn."""
     prompts = []
 
-    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000):
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
         prompts.append(prompt)
         return _FAKE_LLM_TEXT, 7
 
@@ -287,7 +316,8 @@ def test_chat_system_prompt_carries_live_clock(monkeypatch):
     knows the current date/time."""
     systems = []
 
-    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000):
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
         systems.append(system)
         return _FAKE_LLM_TEXT, 7
 
