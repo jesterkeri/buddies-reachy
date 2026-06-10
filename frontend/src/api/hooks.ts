@@ -757,6 +757,14 @@ export function useSendMessage() {
             timestamp: Date.now(),
             agentColor: actualAgent.color,
           };
+          // Codex #98 r2 MINOR — the poller may have WON the race: it polls
+          // at 1s, and the backend now publishes the to="User" channel copy
+          // (id=rid) during the request, before this handler runs. If the
+          // poller already rendered `${rid}-send`, skip our push — its copy
+          // is the same suffixed text with the same author. (The reverse
+          // order is already safe: the poller skips on the bare id we
+          // register below.)
+          const pollerWon = seenMessageIds.has(`${responseMsg.id}-send`);
           seenMessageIds.add(responseMsg.id);
           // The poller (above, ~line 580) generates `${id}-send` for any
           // msg.to === 'User'. The backend now reuses the same `resp-<uuid>`
@@ -764,11 +772,14 @@ export function useSendMessage() {
           // return path, so the poller's `${id}-send` variant is also
           // pre-registered here to keep dedup honest across the two sources.
           seenMessageIds.add(`${responseMsg.id}-send`);
-          allMessages = [...allMessages, responseMsg];
-          saveMessagesFor(activeSessionId, allMessages);
-          queryClient.setQueryData<ChatMessage[]>(['allMessages', activeSessionId], allMessages);
+          if (!pollerWon) {
+            allMessages = [...allMessages, responseMsg];
+            saveMessagesFor(activeSessionId, allMessages);
+            queryClient.setQueryData<ChatMessage[]>(['allMessages', activeSessionId], allMessages);
+          }
 
-          // Log to Intel feed
+          // Log to Intel feed (unconditional — the poller path never logs
+          // Intel events, so this is the only record of the reply either way)
           pushEvent('message', actualAgent.name, agentResponse.text.slice(0, 100));
         } else {
           // Agent didn't respond — add error message

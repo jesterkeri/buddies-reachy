@@ -1,0 +1,177 @@
+"""#98 — integration tests for the chat handler's auto-trigger contract.
+
+Codex r2 asked for exactly this: monkeypatch timed_chat + append_task and
+pin (a) the deterministic confirmation lands in BOTH agentResponse.text and
+the published to="User" channel copy under the same rid, (b) the failure
+paths append the scratch-that line, (c) the bare-trigger shape appends the
+"nothing was added" line instead of letting the prompt-block claim stand.
+
+The LLM is faked, the task store is faked — what's under test is the
+backend coordination: suffix wording, branch selection, and the deferred
+Buddy->User publish carrying the finalized reply.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import types
+
+os.environ.setdefault(
+    "BUDDIES_AUTH_SECRET", "test-secret-0123456789abcdef0123456789")
+os.environ.setdefault("BUDDIES_PUBLIC_ORIGIN", "http://localhost:5173")
+os.environ.setdefault("BUDDIES_HOME", tempfile.mkdtemp(prefix="buddies-autotrig-"))
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+from fastapi.testclient import TestClient
+
+import api
+import auth
+import channel
+from encryption_errors import MemoryLocked
+
+_HDRS = {"Origin": "http://localhost:5173", "X-Buddies-CSRF": "1"}
+
+# Fake LLM reply: must NOT parse as an agent name (so the Step-3 classifier
+# falls through to Buddy) and must NOT contain CRITICAL (so triggers.evaluate
+# stays quiet).
+_FAKE_LLM_TEXT = "Hello from the squad! All good here."
+
+_FAKE_CFG = types.SimpleNamespace(
+    agent="fake", api_key="k", base_url="http://fake/v1", model="fake-model")
+
+
+def _client() -> TestClient:
+    client = TestClient(api.core_app)
+    client.cookies.set(
+        auth.AUTH_COOKIE_NAME,
+        auth.mint_user_token(
+            "0x1111111111111111111111111111111111111111", "alice",
+            api._auth_cfg()),
+    )
+    return client
+
+
+def _send(client: TestClient, content: str) -> dict:
+    sid = client.post(
+        "/api/messaging/sessions", headers=_HDRS,
+        json={"agentId": "buddy"},
+    ).json()["sessionId"]
+    response = client.post(
+        f"/api/messaging/sessions/{sid}/messages", headers=_HDRS,
+        json={"content": content},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["agentResponse"]
+
+
+def _patch_llm(monkeypatch) -> None:
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000):
+        return _FAKE_LLM_TEXT, 7
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
+
+
+def test_tracked_task_suffix_in_response_and_channel(monkeypatch):
+    """Happy path with a temporal request: suffix (confirmation + the
+    no-scheduler caveat) appears in agentResponse.text AND in the to="User"
+    channel copy under the SAME rid — the deferred-publish contract."""
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(
+        api.task_store, "append_task",
+        lambda uid, task: {"tasks": [task], "stored": 1, "dropped": 0})
+
+    resp = _send(_client(), "todo: bump GLM-5 max_tokens tomorrow")
+
+    text = resp["text"]
+    assert text.startswith(_FAKE_LLM_TEXT)
+    assert "Already handled, no need to confirm" in text
+    assert "Missions board" in text
+    # Temporal request -> the honest tracked-not-scheduled caveat.
+    assert "can't ping you at a set time" in text
+
+    published = [m for m in channel.recent(200)
+                 if m.get("id") == resp["responseId"]]
+    assert len(published) == 1, "exactly one channel copy under the rid"
+    assert published[0]["to"] == "User"
+    assert published[0]["from"] == "Buddy"
+    # The channel copy carries the SUFFIXED text (Codex r1 MAJOR — the
+    # publish is deferred until after the auto-trigger finalizes reply).
+    assert published[0]["content"] == text
+
+
+def test_tracked_task_without_time_has_no_scheduler_caveat(monkeypatch):
+    """No time named -> clean confirm, no caveat."""
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(
+        api.task_store, "append_task",
+        lambda uid, task: {"tasks": [task], "stored": 1, "dropped": 0})
+
+    resp = _send(_client(), "todo: review the staking contract")
+    assert "Already handled, no need to confirm" in resp["text"]
+    assert "can't ping you at a set time" not in resp["text"]
+
+
+def test_storage_failure_appends_scratch_that(monkeypatch):
+    """append_task raising -> honest 'did NOT get tracked' line (Codex r1
+    MAJOR), still HTTP 200 with the LLM reply preserved.
+
+    Content is chosen to route to BUDDY (no domain keywords) because only
+    the receptionist path publishes a to="User" channel copy under the rid
+    — inferred-routing turns intentionally publish only the specialist's
+    RAW to="Team" provenance, never the suffixed reply.
+    """
+    _patch_llm(monkeypatch)
+
+    def boom(uid, task):
+        raise RuntimeError("sidecar exploded")
+    monkeypatch.setattr(api.task_store, "append_task", boom)
+
+    resp = _send(_client(), "todo: water the office plants")
+    assert "scratch that" in resp["text"]
+    assert "did NOT get tracked" in resp["text"]
+    # The deferred channel copy matches the corrected text too.
+    published = [m for m in channel.recent(200)
+                 if m.get("id") == resp["responseId"]]
+    assert published and published[0]["content"] == resp["text"]
+
+
+def test_memory_locked_gets_tailored_copy(monkeypatch):
+    """Codex r2 MINOR — MemoryLocked must NOT say 'try again in a moment'
+    (retrying can never fix a locked store); it points at the unlock."""
+    _patch_llm(monkeypatch)
+
+    def locked(uid, task):
+        raise MemoryLocked("alice")
+    monkeypatch.setattr(api.task_store, "append_task", locked)
+
+    resp = _send(_client(), "todo: review the staking contract")
+    assert "memory is locked" in resp["text"]
+    assert "did NOT get tracked" in resp["text"]
+    assert "Try again in a moment" not in resp["text"]
+
+
+def test_bare_trigger_appends_nothing_added_line(monkeypatch):
+    """Codex r2 MAJOR — bare trigger ('track this' with no title) creates
+    NO card; the deterministic line must say nothing was added so the
+    prompt-block's 'acknowledge as handled' can't stand uncorrected."""
+    _patch_llm(monkeypatch)
+
+    calls = []
+    monkeypatch.setattr(
+        api.task_store, "append_task",
+        lambda uid, task: calls.append(task) or {"tasks": [task]})
+
+    resp = _send(_client(), "track this")
+    assert calls == [], "no card may be created for a bare trigger"
+    assert "nothing was added to your Missions board" in resp["text"]
+
+
+def test_non_task_message_gets_no_suffix(monkeypatch):
+    """A plain message (no task intent) must not grow any suffix."""
+    _patch_llm(monkeypatch)
+
+    resp = _send(_client(), "how is everyone doing over there?")
+    assert resp["text"] == _FAKE_LLM_TEXT

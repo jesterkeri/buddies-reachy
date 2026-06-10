@@ -926,9 +926,54 @@ async def send_message(sid: str, req: Request):
             "discussion": [],
             "statusHistory": [],
         }
+        # Codex #98 r2 NIT — keep ONLY the store call inside the try so a
+        # (however unlikely) post-landed exception can't fall into a failure
+        # branch and falsely append "did NOT get tracked" after the task
+        # landed. The landed/cap branches live in `else`.
         try:
             result = await asyncio.to_thread(
                 task_store.append_task, session["userId"], task)
+        except (MemoryLocked, WrongKey) as exc:
+            # Codex #98 r2 MINOR — these two get tailored copy because "try
+            # again in a moment" can never be true for either: a locked store
+            # needs the unlock signature, a wrong-key store needs operator/
+            # wallet attention. Swallowing (not re-raising) stays correct —
+            # the LLM reply already succeeded and cost money; failing the
+            # whole request to 412/409 over a side-effect would lose it.
+            print(f"[chief-auto-trigger] task store locked/wrong-key: {exc}")
+            channel.publish(
+                "Chief", "Team",
+                f"Task store unavailable while tracking \"{title}\" "
+                f"({type(exc).__name__}).")
+            if isinstance(exc, MemoryLocked):
+                reply += (
+                    f"\n\n— Actually, scratch that — I couldn't save \"{title}\" "
+                    "because your memory is locked right now, so it did NOT get "
+                    "tracked. Unlock it (the signature prompt) and ask me again."
+                )
+            else:
+                reply += (
+                    f"\n\n— Actually, scratch that — I couldn't save \"{title}\" "
+                    "— your task store was sealed under a different wallet, so "
+                    "it did NOT get tracked. Switch to the wallet you signed in "
+                    "with and try again."
+                )
+        except Exception as exc:
+            # Codex r1 MAJOR — a storage exception used to be ONLY logged. But
+            # the prompt block tells agents the card is already created, so the
+            # LLM reply may claim "it's on your board" while nothing landed.
+            # Append an honest failure line so the user isn't misled, and drop
+            # a war-room provenance note.
+            print(f"[chief-auto-trigger] append_task failed: {exc}")
+            channel.publish(
+                "Chief", "Team",
+                f"Task store error while tracking \"{title}\": {str(exc)[:120]}")
+            reply += (
+                f"\n\n— Actually, scratch that — I hit a snag saving \"{title}\" "
+                "to your Missions board (storage error), so it did NOT get "
+                "tracked. Try again in a moment."
+            )
+        else:
             # Bundle 4 v1.1 — inspect the return. write_tasks normalizes via
             # `raw_list[:MAX_TASKS_PER_ENTITY]`, so an append past the 256
             # cap silently truncates from the tail (our new task). Publishing
@@ -976,21 +1021,19 @@ async def send_message(sid: str, req: Request):
                     f"{task_store.MAX_TASKS_PER_ENTITY}-task cap. Close one in "
                     "the Missions tab and ask again."
                 )
-        except Exception as exc:
-            # Codex r1 MAJOR — a storage exception used to be ONLY logged. But
-            # the prompt block tells agents the card is already created, so the
-            # LLM reply may claim "it's on your board" while nothing landed.
-            # Append an honest failure line so the user isn't misled, and drop
-            # a war-room provenance note.
-            print(f"[chief-auto-trigger] append_task failed: {exc}")
-            channel.publish(
-                "Chief", "Team",
-                f"Task store error while tracking \"{title}\": {str(exc)[:120]}")
-            reply += (
-                f"\n\n— Actually, scratch that — I hit a snag saving \"{title}\" "
-                "to your Missions board (storage error), so it did NOT get "
-                "tracked. Try again in a moment."
-            )
+    elif intent:
+        # Codex #98 r2 MAJOR — bare trigger with no extractable title
+        # ("track this", "remind me", "track this?"). is_task_intent returns
+        # (True, "") and NO card is created — but TASK_BOARD_AWARENESS tells
+        # every agent to acknowledge tracking as already handled, so without
+        # this line the model can assert a card that was deliberately never
+        # created. Same uncorrected-lie class as the storage-failure MAJOR.
+        # Deterministic, same suffix style as the other branches.
+        reply += (
+            "\n\n— Heads up: I couldn't tell what exactly you wanted tracked, "
+            "so nothing was added to your Missions board. Say something like "
+            "\"track this: finish the report\" and I'll pin it."
+        )
 
     # Codex #98 r1 MAJOR — the deferred receptionist publish. Now that the
     # auto-trigger has finalized `reply` (with any task confirmation), emit the
