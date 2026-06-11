@@ -26,11 +26,22 @@ export interface ChatMessage {
   agentColor?: string;
 }
 
+export interface AgentHealth {
+  status: string; // "ok" | "error" — outcome of the agent's last 0G call
+  model: string;
+  kind: string;
+  at: number;
+  reason?: string;
+}
+
 export interface AgentState {
   agentName: string;
   status: string;
   currentTask?: string;
   lastUpdated: number;
+  // #106 — last-call health from the backend receipts ledger; null until
+  // the agent's first call this session.
+  health?: AgentHealth | null;
 }
 
 export interface AlertAffectedInstance {

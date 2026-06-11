@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useAgents, useAgentStates } from '../../api/hooks';
 import AgentAvatar from '../shared/AgentAvatar';
 import { useSession, getNextBreakIn, getBreakInterval, isBreakDue, takeBreak, setBreakStyle, setCustomDurations, getAvailableBreakStyles } from '../session/sessionStore';
-import { getAgentConnectionInfo } from '../../utils/agent-status';
+import { getAgentConnectionInfo, getAgentLiveInfo } from '../../utils/agent-status';
 
 // Human-readable labels for break styles
 const BREAK_STYLE_LABELS: Record<string, string> = {
@@ -113,8 +113,8 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
   const [customWork, setCustomWork] = useState(session.customWorkMin || 30);
   const [customRest, setCustomRest] = useState(session.customRestMin || 5);
 
-  const stateMap = new Map<string, { status: string; currentTask?: string }>();
-  states?.forEach((s) => stateMap.set(s.agentName, { status: s.status, currentTask: s.currentTask }));
+  const stateMap = new Map<string, { status: string; currentTask?: string; health?: import('../../types').AgentHealth | null }>();
+  states?.forEach((s) => stateMap.set(s.agentName, { status: s.status, currentTask: s.currentTask, health: s.health }));
 
   useEffect(() => {
     if (!session.active) return;
@@ -141,13 +141,19 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
   const configuredAgents = Array.from(connectionInfos.values()).filter((info) => info.state === 'configured').length;
   const defaultAgents = Array.from(connectionInfos.values()).filter((info) => info.state === 'default').length;
 
-  const squadBadge = configuredAgents > 0 && defaultAgents > 0
-    ? `${configuredAgents} CONFIG / ${defaultAgents} DEFAULT`
-    : configuredAgents > 0
-      ? `${configuredAgents} CONFIGURED`
-      : defaultAgents > 0
-        ? `${defaultAgents} DEFAULT`
-        : 'NO AGENTS';
+  // #106 — surface failing agents at squad level: an ERROR count beats the
+  // config-derived label (real signal over configuration optimism).
+  const errorAgents = (agents || []).filter(
+    (a) => stateMap.get(a.name)?.health?.status === 'error').length;
+  const squadBadge = errorAgents > 0
+    ? `${errorAgents} ERROR / ${availableAgents - errorAgents} OK`
+    : configuredAgents > 0 && defaultAgents > 0
+      ? `${configuredAgents} CONFIG / ${defaultAgents} DEFAULT`
+      : configuredAgents > 0
+        ? `${configuredAgents} CONFIGURED`
+        : defaultAgents > 0
+          ? `${defaultAgents} DEFAULT`
+          : 'NO AGENTS';
 
   return (
     <aside className="w-64 panel shadow-none rounded-none flex flex-col" style={{ backgroundColor: '#232A38', borderRight: '4px solid #0A0A0A' }}>
@@ -322,20 +328,26 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
           const skills = AGENT_SKILLS[agent.name] || Object.entries(AGENT_SKILLS).find(([k]) => agent.name.includes(k))?.[1] || [];
 
           const connection = connectionInfos.get(agent.name) || {
-            state: 'disconnected',
+            state: 'disconnected' as const,
             label: 'DISCONNECTED',
             color: '#E41937',
             detail: 'No usable provider is configured',
           };
+          // #106 — overlay real last-call health on the config-derived
+          // state, so the badge can't claim green for an agent whose last
+          // 0G call failed (or that hasn't been called this session).
+          const live = getAgentLiveInfo(connection, state?.health);
           const isConnected = connection.state !== 'disconnected';
+          const hasError = live.label === 'ERROR';
+          const badgeFilled = hasError || connection.state === 'configured';
 
           return (
             <div
               key={agent.id}
               className="px-3 py-2.5 border-2 transition-all cursor-pointer"
               style={{
-                borderColor: isConnected ? 'rgba(242,244,243,0.08)' : 'rgba(228,25,55,0.3)',
-                backgroundColor: !isConnected ? 'rgba(228,25,55,0.05)' : 'transparent',
+                borderColor: isConnected && !hasError ? 'rgba(242,244,243,0.08)' : 'rgba(228,25,55,0.3)',
+                backgroundColor: !isConnected || hasError ? 'rgba(228,25,55,0.05)' : 'transparent',
               }}
             >
               <div className="flex items-center gap-2.5">
@@ -347,17 +359,18 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
                     <EditableName agentKey={agent.name} />
                     <span
                       className="text-[8px] font-mono font-bold px-1.5 py-0.5 border-2"
+                      title={live.detail}
                       style={{
-                        borderColor: connection.color,
-                        color: connection.state === 'configured' ? '#0A0A0A' : connection.color,
-                        backgroundColor: connection.state === 'configured' ? connection.color : `${connection.color}22`,
+                        borderColor: live.color,
+                        color: badgeFilled ? '#0A0A0A' : live.color,
+                        backgroundColor: badgeFilled ? live.color : `${live.color}22`,
                       }}
                     >
-                      {connection.label}
+                      {live.label}
                     </span>
                   </div>
-                  <p className="text-[9px] font-mono" style={{ color: isConnected ? 'rgba(242,244,243,0.35)' : '#E41937' }}>
-                    {isConnected ? `${role} • ${connection.detail}` : connection.detail}
+                  <p className="text-[9px] font-mono" style={{ color: isConnected && !hasError ? 'rgba(242,244,243,0.35)' : '#E41937' }}>
+                    {isConnected ? `${role} • ${live.detail}` : live.detail}
                   </p>
                 </div>
               </div>

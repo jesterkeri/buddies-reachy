@@ -1,5 +1,5 @@
 import type { AiConfig } from '../components/settings/settingsStore';
-import type { AgentInfo } from '../types';
+import type { AgentHealth, AgentInfo } from '../types';
 
 // [buddies-reachy demo patch 2a] '0g' added so all-0G agents count as online
 // without a user-supplied key (the product runs on bundled 0G inference).
@@ -80,5 +80,47 @@ export function getAgentConnectionInfo(agentName: string, aiConfig: AiConfig, re
     label: 'DISCONNECTED',
     color: '#E41937',
     detail: 'No usable provider is configured',
+  };
+}
+
+/**
+ * #106 — overlay LIVE health (the agent's last real 0G call, from the
+ * backend receipts ledger) on top of the config-derived state. The config
+ * answer is "could this agent work?"; the health answer is "did it,
+ * last time we tried?". The badge shows the stronger signal:
+ *  - last call errored  -> ERROR (red) with the failure reason
+ *  - last call ok       -> LIVE (green) with the model that answered
+ *  - no call yet        -> config label in neutral grey ("unproven") —
+ *    never a green badge for an agent that hasn't proven itself this
+ *    session. DISCONNECTED config always wins (no provider = no calls).
+ */
+export function getAgentLiveInfo(
+  base: AgentConnectionInfo,
+  health: AgentHealth | null | undefined,
+): AgentConnectionInfo {
+  if (base.state === 'disconnected') return base;
+
+  if (health?.status === 'error') {
+    return {
+      state: base.state,
+      label: 'ERROR',
+      color: '#E41937',
+      detail: `Last 0G call failed${health.reason ? `: ${health.reason}` : ''}`,
+    };
+  }
+
+  if (health?.status === 'ok') {
+    return {
+      state: base.state,
+      label: 'LIVE',
+      color: '#22C55E',
+      detail: `Last call ok • ${health.model}`,
+    };
+  }
+
+  return {
+    ...base,
+    color: '#9CA3AF',
+    detail: `${base.detail} — not yet called this session`,
   };
 }

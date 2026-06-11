@@ -965,8 +965,10 @@ async def send_message(sid: str, req: Request):
         # RuntimeError = missing 0G config (creds not yet funded/set in .env)
         _set_state(target, "idle")
         _set_state("Buddy", "idle")  # relay may have left Buddy 'working' (Codex MINOR)
+        # #106 — reason rides into the receipt so the sidebar's red badge
+        # can say WHY (tooltip), not just that it failed.
         receipts.record(call_agent, getattr(_MODEL_CACHE.get(call_agent), "model", "?"),
-                        "error", 0, call_kind)
+                        "error", 0, call_kind, reason=str(e)[:120])
         # Codex r1 MINOR — attribute the error bubble to whoever actually
         # failed (call_agent: the specialist on a passthrough error, Buddy on
         # a relay error). Without actualAgent the frontend falls back to
@@ -1218,7 +1220,24 @@ async def get_messages(req: Request, sid: str):
 
 @core_app.get("/api/buddies/states")
 async def get_states():
-    return {"data": list(AGENT_STATE.values())}
+    # #106 — enrich each agent with last-call health from the receipts
+    # ledger so the sidebar badge reflects REALITY: red when the agent's
+    # last 0G call failed, green when it succeeded, neutral when the agent
+    # hasn't been called this session (receipts are in-memory, so "this
+    # session" = since backend boot). Replaces frontend patch 2's
+    # hardcoded all-available badge, which showed Hawk green while its
+    # provider 404'd live.
+    last = receipts.last_by_agent()
+    out = []
+    for item in AGENT_STATE.values():
+        row = dict(item)
+        r = last.get(item["agentName"])
+        row["health"] = ({
+            "status": r["status"], "model": r["model"], "kind": r["kind"],
+            "at": r["timestamp"], "reason": r.get("reason", ""),
+        } if r else None)
+        out.append(row)
+    return {"data": out}
 
 
 @core_app.get("/api/receipts")
