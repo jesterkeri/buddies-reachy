@@ -3,6 +3,7 @@ import { useAgents, useAgentStates } from '../../api/hooks';
 import AgentAvatar from '../shared/AgentAvatar';
 import { useSession, getNextBreakIn, getBreakInterval, isBreakDue, takeBreak, setBreakStyle, setCustomDurations, getAvailableBreakStyles } from '../session/sessionStore';
 import { getAgentConnectionInfo, getAgentLiveInfo } from '../../utils/agent-status';
+import type { AgentHealth } from '../../types';
 
 // Human-readable labels for break styles
 const BREAK_STYLE_LABELS: Record<string, string> = {
@@ -113,7 +114,7 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
   const [customWork, setCustomWork] = useState(session.customWorkMin || 30);
   const [customRest, setCustomRest] = useState(session.customRestMin || 5);
 
-  const stateMap = new Map<string, { status: string; currentTask?: string; health?: import('../../types').AgentHealth | null }>();
+  const stateMap = new Map<string, { status: string; currentTask?: string; health?: AgentHealth | null }>();
   states?.forEach((s) => stateMap.set(s.agentName, { status: s.status, currentTask: s.currentTask, health: s.health }));
 
   useEffect(() => {
@@ -145,8 +146,10 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
   // config-derived label (real signal over configuration optimism).
   const errorAgents = (agents || []).filter(
     (a) => stateMap.get(a.name)?.health?.status === 'error').length;
+  // (Codex #106 NIT — don't count unproven agents as "OK"; the per-agent
+  // rule refuses green without proof, so the header shouldn't grant it.)
   const squadBadge = errorAgents > 0
-    ? `${errorAgents} ERROR / ${availableAgents - errorAgents} OK`
+    ? `${errorAgents} AGENT ERROR${errorAgents > 1 ? 'S' : ''}`
     : configuredAgents > 0 && defaultAgents > 0
       ? `${configuredAgents} CONFIG / ${defaultAgents} DEFAULT`
       : configuredAgents > 0

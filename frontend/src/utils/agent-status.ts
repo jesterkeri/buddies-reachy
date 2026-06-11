@@ -114,7 +114,10 @@ export function getAgentLiveInfo(
       state: base.state,
       label: 'LIVE',
       color: '#22C55E',
-      detail: `Last call ok • ${health.model}`,
+      // kind included (Codex #106 NIT) so a triage receipt on Chief reads
+      // "ok • triage • qwen..." instead of looking like a wrong-model bug
+      // (the classifier deliberately runs on Buddy's engine, #105).
+      detail: `Last call ok • ${health.kind} • ${health.model}`,
     };
   }
 
