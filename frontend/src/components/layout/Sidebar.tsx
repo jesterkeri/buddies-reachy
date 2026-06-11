@@ -117,6 +117,15 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
   const stateMap = new Map<string, { status: string; currentTask?: string; health?: AgentHealth | null }>();
   states?.forEach((s) => stateMap.set(s.agentName, { status: s.status, currentTask: s.currentTask, health: s.health }));
 
+  // #106 staleness decay — a LIVE badge must flip to STALE even when no new
+  // state data arrives (React Query won't re-render on identical payloads),
+  // so the decay boundary gets its own 30s clock tick.
+  const [nowTick, setNowTick] = useState(Date.now());
+  useEffect(() => {
+    const interval = setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => clearInterval(interval);
+  }, []);
+
   useEffect(() => {
     if (!session.active) return;
     const tick = () => {
@@ -339,7 +348,7 @@ export default function Sidebar({ onChipPrompt }: { onChipPrompt?: (prompt: stri
           // #106 — overlay real last-call health on the config-derived
           // state, so the badge can't claim green for an agent whose last
           // 0G call failed (or that hasn't been called this session).
-          const live = getAgentLiveInfo(connection, state?.health);
+          const live = getAgentLiveInfo(connection, state?.health, nowTick);
           const isConnected = connection.state !== 'disconnected';
           const hasError = live.label === 'ERROR';
           const badgeFilled = hasError || connection.state === 'configured';

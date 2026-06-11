@@ -83,20 +83,40 @@ export function getAgentConnectionInfo(agentName: string, aiConfig: AiConfig, re
   };
 }
 
+// #106 staleness decay (Joshua's call: 5 minutes) — fresh green doubles as
+// an ACTIVITY light: every receipt counts (chat turns, triage, triggers,
+// background watch scans), so a glance shows whether an agent has actually
+// been doing things recently, not just that it worked once today.
+export const HEALTH_FRESH_MS = 5 * 60 * 1000;
+
+function formatAge(ms: number): string {
+  const m = Math.floor(ms / 60_000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m}m ago`;
+  return `${Math.floor(m / 60)}h ago`;
+}
+
 /**
  * #106 — overlay LIVE health (the agent's last real 0G call, from the
  * backend receipts ledger) on top of the config-derived state. The config
  * answer is "could this agent work?"; the health answer is "did it,
  * last time we tried?". The badge shows the stronger signal:
- *  - last call errored  -> ERROR (red) with the failure reason
- *  - last call ok       -> LIVE (green) with the model that answered
- *  - no call yet        -> config label in neutral grey ("unproven") —
+ *  - last call errored      -> ERROR (red) with the failure reason + age.
+ *    ERROR never decays: a failure stays visible until a success clears
+ *    it (or a backend restart resets to unproven) — fading it to grey
+ *    would hide exactly what the badge exists to show.
+ *  - last call ok, <5m ago  -> LIVE (green) with kind + model + age
+ *  - last call ok, older    -> STALE (grey) — it worked, but the agent
+ *    hasn't done anything (foreground or background) in 5+ minutes
+ *  - no call yet            -> config label in neutral grey ("unproven") —
  *    never a green badge for an agent that hasn't proven itself this
  *    session. DISCONNECTED config always wins (no provider = no calls).
+ * `nowMs` is injectable so the decay boundary is testable.
  */
 export function getAgentLiveInfo(
   base: AgentConnectionInfo,
   health: AgentHealth | null | undefined,
+  nowMs: number = Date.now(),
 ): AgentConnectionInfo {
   if (base.state === 'disconnected') return base;
 
@@ -105,20 +125,21 @@ export function getAgentLiveInfo(
       state: base.state,
       label: 'ERROR',
       color: '#E41937',
-      detail: `Last 0G call failed${health.reason ? `: ${health.reason}` : ''}`,
+      detail: `Last 0G call failed${health.reason ? `: ${health.reason}` : ''}`
+        + ` • ${formatAge(nowMs - health.at)}`,
     };
   }
 
   if (health?.status === 'ok') {
-    return {
-      state: base.state,
-      label: 'LIVE',
-      color: '#22C55E',
-      // kind included (Codex #106 NIT) so a triage receipt on Chief reads
-      // "ok • triage • qwen..." instead of looking like a wrong-model bug
-      // (the classifier deliberately runs on Buddy's engine, #105).
-      detail: `Last call ok • ${health.kind} • ${health.model}`,
-    };
+    const age = nowMs - health.at;
+    // kind included (Codex #106 NIT) so a triage receipt on Chief reads
+    // "ok • triage • qwen..." instead of looking like a wrong-model bug
+    // (the classifier deliberately runs on Buddy's engine, #105).
+    const detail = `Last call ok • ${health.kind} • ${health.model} • ${formatAge(age)}`;
+    if (age > HEALTH_FRESH_MS) {
+      return { state: base.state, label: 'STALE', color: '#9CA3AF', detail };
+    }
+    return { state: base.state, label: 'LIVE', color: '#22C55E', detail };
   }
 
   return {
