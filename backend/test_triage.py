@@ -336,6 +336,26 @@ def test_parse_fallback_choice_skips_leading_blank_lines():
     assert triage.parse_fallback_choice("\n\n  \nHawk\nfollowing prose") == "Hawk"
 
 
+def test_parse_fallback_choice_forgives_emoji_decoration():
+    """Multi-model split — the classifier runs on the qwen instruct tier,
+    which decorates replies (live probe: "Say OK" -> "OK! 😊"). Emoji and
+    unicode punctuation around the name must unwrap; the name must
+    survive intact (incl. the two-word agent)."""
+    assert triage.parse_fallback_choice("Radar 😊") == "Radar"
+    assert triage.parse_fallback_choice("😊 Radar!") == "Radar"
+    assert triage.parse_fallback_choice("✨Bounty Hunter✨") == "Bounty Hunter"
+    assert triage.parse_fallback_choice("→ Hawk ←") == "Hawk"
+
+
+def test_parse_fallback_choice_decoration_does_not_loosen_strictness():
+    """The emoji shave is decoration-forgiveness only: verbose multi-line
+    replies and prose-wrapped names are still rejected (first-non-empty-
+    line policy, Bundle 4 v1.1)."""
+    assert triage.parse_fallback_choice(
+        "Reasoning: this is clearly security 🤔\nHawk") is None
+    assert triage.parse_fallback_choice("I think Hawk fits best 😊") is None
+
+
 def test_parse_fallback_choice_returns_none_for_unknown():
     assert triage.parse_fallback_choice("RandomAgentName") is None
     assert triage.parse_fallback_choice("") is None

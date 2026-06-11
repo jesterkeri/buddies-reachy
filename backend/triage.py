@@ -232,6 +232,15 @@ def parse_fallback_choice(text: str,
             if new == cand:
                 break
             cand = new
+        # Multi-model split — the classifier now runs on the qwen instruct
+        # tier, which decorates replies with emoji (live probe: "Say OK" ->
+        # "OK! 😊"). The ASCII wrapper set above can't strip those, so a
+        # "Radar 😊" reply silently failed to Buddy. Final unwrap: shave
+        # ANY leading/trailing non-letter runs (emoji, unicode punctuation)
+        # while keeping the strict first-line-only policy — a verbose
+        # multi-line reply is still rejected, only decoration is forgiven.
+        # Inner spaces survive, so "Bounty Hunter" still matches.
+        cand = re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", cand)
         # First non-empty line is the only one we honor. Match or None.
         return name_by_lower.get(cand.lower()) if cand else None
     return None
