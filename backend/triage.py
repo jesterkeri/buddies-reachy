@@ -240,6 +240,9 @@ def parse_fallback_choice(text: str,
         # while keeping the strict first-line-only policy — a verbose
         # multi-line reply is still rejected, only decoration is forgiven.
         # Inner spaces survive, so "Bounty Hunter" still matches.
+        # ASSUMES agent names are letters + spaces only — a future name
+        # carrying digits (e.g. "Hawk2") would shave to "Hawk" and
+        # mis-resolve; revisit this strip if that ever changes.
         cand = re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", cand)
         # First non-empty line is the only one we honor. Match or None.
         return name_by_lower.get(cand.lower()) if cand else None

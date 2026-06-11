@@ -718,8 +718,11 @@ async def send_message(sid: str, req: Request):
                 # right agent", not silent magic.
                 channel.publish("Chief", "Team",
                                 f"This one's {picked}'s lane — routing it over.")
-                # Still not explicit -> same-model passthrough attributes
-                # the bubble to the specialist (#97).
+                # Still not explicit -> passthrough or relay depending on
+                # whether the specialist shares Buddy's model (#97): under
+                # the 3-tier split, Bounty Hunter passthroughs (same qwen
+                # tier), Chief/Radar/Hawk routes take the true-relay branch
+                # and the bubble is Buddy's.
         except Exception:
             pass  # fall through to Buddy default
     call_agent, call_kind = target, "chat"
