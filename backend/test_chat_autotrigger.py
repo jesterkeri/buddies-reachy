@@ -238,6 +238,92 @@ def test_bare_trigger_appends_nothing_added_line(monkeypatch):
     assert "nothing was added to your Missions board" in resp["text"]
 
 
+# ── #107 — Bounty Hunter fabrication guard ──
+
+_FABRICATED_BH_TEXT = (
+    "Let's scan the opportunities — I'm pulling live data from hackathons "
+    "and bug bounties.\n\n(All with live listings fetched just now)\n\n"
+    "| Opportunity | Prize | Deadline |\n"
+    "| MadeUp Hack | $50K total | Jun 27 |\n"
+)
+
+_HONEST_BH_TEXT = (
+    "I can pull live listings when you ask about hackathons or bounties — "
+    "my feeds didn't run for this message, so no specific events from me. "
+    "Want me to scan?"
+)
+
+
+def _bh_guard_setup(monkeypatch, llm_text: str, fetch_items: list) -> None:
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
+        if "routing classifier" in system:
+            return "Bounty Hunter", 5
+        return llm_text, 7
+
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    monkeypatch.setattr(api, "_model", lambda name: _FAKE_CFG)
+    monkeypatch.setattr(api.bounties, "fetch_devpost", lambda: fetch_items)
+    monkeypatch.setattr(
+        api.bounties, "format_listings",
+        lambda items: "Live hackathon listings (fetched just now from "
+                      "devpost.com — REAL data): MadeUp Hack $50K")
+
+
+def test_bounty_intent_widened_to_earn_shapes():
+    """#107 — money-shaped wording now gates the live fetch (the live miss:
+    'earn from my coding skills' fetched nothing)."""
+    for content in (
+        "any good ways to earn from my coding skills this month?",
+        "how do i make some money on the side?",
+        "looking for a side hustle",
+        "i need more income this summer",
+        "ways to get paid for open source work",
+    ):
+        assert api._BOUNTY_INTENT.search(content), content
+    # The original narrow-phrase guards still hold.
+    assert not api._BOUNTY_INTENT.search("the job failed on CI again")
+    assert not api._BOUNTY_INTENT.search("grant access to the repo")
+
+
+def test_fetchless_fabrication_gets_corrected(monkeypatch):
+    """#107 — no fetch ran (no intent words in the message) but the reply
+    claims live listings AND looks like listings: the deterministic
+    correction lands on the user-facing reply and a war-room note fires."""
+    _bh_guard_setup(monkeypatch, _FABRICATED_BH_TEXT, fetch_items=[])
+
+    resp = _send(_client(), "what should i do with my coding skills soon?")
+    assert resp["routedTo"] == "Bounty Hunter"
+    assert "no live listings were actually fetched" in resp["text"]
+    assert "UNVERIFIED" in resp["text"]
+    notes = [m for m in channel.recent(200)
+             if m.get("from") == "Bounty Hunter"
+             and "No live fetch ran this turn" in (m.get("content") or "")]
+    assert notes, "war-room fabrication note missing"
+
+
+def test_injected_listings_get_no_correction(monkeypatch):
+    """#107 — when REAL listings were injected, 'fetched just now' is the
+    truth; the guard must stay silent."""
+    _bh_guard_setup(monkeypatch, _FABRICATED_BH_TEXT,
+                    fetch_items=[{"title": "MadeUp Hack"}])
+
+    # Intent word present -> fetch branch runs -> items injected.
+    resp = _send(_client(), "any hackathons worth entering this month?")
+    assert resp["routedTo"] == "Bounty Hunter"
+    assert "no live listings were actually fetched" not in resp["text"]
+
+
+def test_honest_fetchless_reply_gets_no_correction(monkeypatch):
+    """#107 — an honest 'I can pull live listings, just ask' mentions live
+    data but has NO listing shape: the guard must not fire."""
+    _bh_guard_setup(monkeypatch, _HONEST_BH_TEXT, fetch_items=[])
+
+    resp = _send(_client(), "what should i do with my coding skills soon?")
+    assert resp["routedTo"] == "Bounty Hunter"
+    assert "no live listings were actually fetched" not in resp["text"]
+
+
 def test_non_task_message_gets_no_suffix(monkeypatch):
     """A plain message (no task intent) must not grow any suffix."""
     _patch_llm(monkeypatch)

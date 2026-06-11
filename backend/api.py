@@ -53,14 +53,36 @@ from encryption_errors import MemoryLocked, WrongKey, CryptoStorageError
 from tools import bounties
 
 # Narrow phrases so "the job failed" / "grant access" don't trigger Devpost.
+# #107 — widened with earn/money shapes: "any good ways to earn from my
+# coding skills?" routed to Bounty Hunter but matched nothing here, so no
+# live fetch ran and the qwen tier fabricated listings. Low false-positive
+# risk: this regex only gates the fetch on turns ALREADY routed to Bounty
+# Hunter, where money-shaped wording means opportunity intent.
 _BOUNTY_INTENT = re.compile(
     r"\b("
     r"bount(?:y|ies)|hackathon(?:s)?|opportunit(?:y|ies)|"
     r"grant\s+program(?:s)?|freelance(?:\s+gig)?(?:s)?|"
-    r"job\s+opening(?:s)?"
+    r"job\s+opening(?:s)?|"
+    r"earn(?:ing)?|make\s+(?:some\s+)?money|side\s+hustle(?:s)?|"
+    r"income|get\s+paid|paid\s+gig(?:s)?"
     r")\b",
     re.IGNORECASE,
 )
+
+# #107 — fabrication guard for fetchless Bounty Hunter turns. The
+# deterministic half of the #98 pattern: TOOL_HONESTY asks the model not
+# to invent listings, but the light qwen tier ignored it live (GLM
+# obeyed), producing full tables claiming "live listings fetched just
+# now" on a turn where no fetch ran. Fire only when BOTH shapes appear —
+# a live-data CLAIM and listing-shaped EVIDENCE — so an honest "I can
+# pull live listings, just ask about hackathons" never trips it.
+_BH_LIVE_CLAIM = re.compile(
+    r"(?i)live\s+(?:data|listings?)|fetched\s+just\s+now|"
+    r"listings?\s+fetched|pulling\s+live")
+_BH_LISTING_SHAPE = re.compile(
+    r"(?im)^\s*\|.+\|\s*$"            # markdown table row
+    r"|\$\s?\d[\d,.]*\s?(?:K|M)?\s*(?:\+|total|prize|pool)"  # prize money
+    r"|deadline\s*[:|]")              # deadline fields
 
 # ── In-memory state (resets on restart; demo-scoped) ──
 SESSIONS: dict[str, dict] = {}          # sessionId -> {agentId, userId, messages: []}
@@ -735,10 +757,15 @@ async def send_message(sid: str, req: Request):
         # the LLM ranks them. Replaces the fabrication path for at least one
         # specialist (Codex audit's #1 hallucination risk).
         augmented = content
+        # #107 — tracks whether REAL listings were injected this turn; the
+        # fabrication guard below only fires when they were NOT (an injected
+        # block legitimately says "fetched just now").
+        bounty_live_injected = False
         if target == "Bounty Hunter" and _BOUNTY_INTENT.search(content):
             loop = asyncio.get_running_loop()
             items = await loop.run_in_executor(None, bounties.fetch_devpost)
             if items:
+                bounty_live_injected = True
                 channel.publish("Bounty Hunter", "Team",
                                 f"Pulled {len(items)} live hackathons from "
                                 f"devpost.com — ranking now.")
@@ -946,6 +973,32 @@ async def send_message(sid: str, req: Request):
             "routedTo": target,
             "actualAgent": call_agent,
         }}
+
+    # #107 — deterministic fabrication correction. When Bounty Hunter
+    # answered WITHOUT injected live data but the reply both CLAIMS live
+    # data and LOOKS like listings (tables/prizes/deadlines), the backend
+    # appends the truth rather than trusting the model's self-restraint
+    # (the light tier ignored TOOL_HONESTY live; GLM obeyed). Detection
+    # runs on the specialist's RAW text — a relay paraphrase could drop
+    # the claim wording while the chat still carries invented events.
+    # Same suffix mechanics as #98: lands on `reply`, so the chat bubble,
+    # session history, and pending log all carry it; the to="Team" raw
+    # copy stays raw (war-room provenance is the unedited specialist).
+    if (target == "Bounty Hunter" and not bounty_live_injected
+            and _BH_LIVE_CLAIM.search(specialist_text)
+            and _BH_LISTING_SHAPE.search(specialist_text)):
+        channel.publish(
+            "Bounty Hunter", "Team",
+            "(backend) No live fetch ran this turn — the reply above "
+            "claimed live listings; flagged as unverified to the user.")
+        reply += (
+            "\n\n— Hold on, correction: no live listings were actually "
+            "fetched for this reply (my live feeds only run when you ask "
+            "with words like \"hackathons\", \"bounties\", or \"gigs\"). "
+            "Treat the specific events, prizes, and deadlines above as "
+            "UNVERIFIED. Ask me again with one of those words and I'll "
+            "pull real Devpost listings."
+        )
 
     # Bundle 4 — Pillar ④ Chief auto-trigger. If the user's message carries
     # a "track this" intent, Chief opens a task on their behalf. Best-
