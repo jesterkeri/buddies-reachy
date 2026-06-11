@@ -82,8 +82,8 @@ yet wired in this build. UNLESS the current prompt explicitly contains a
 backend-injected live-data block (for example a section beginning "Live
 hackathon listings (fetched just now from devpost.com — REAL data)"), do NOT
 invent specific results, listings, links, prices, or counts; instead say plainly
-that live feeds are coming soon and offer to reason about anything the user
-pastes or describes. WHEN backend-injected live data IS present, use it as
+that no live feed ran for this request and offer to reason about anything the
+user pastes or describes. WHEN backend-injected live data IS present, use it as
 ground truth: quote titles, prizes, deadlines, and URLs exactly as given, and
 rank or filter them as asked. You can always fully analyze content the user
 provides directly. Never fabricate data to seem more capable."""

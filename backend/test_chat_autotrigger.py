@@ -294,12 +294,27 @@ def test_fetchless_fabrication_gets_corrected(monkeypatch):
 
     resp = _send(_client(), "what should i do with my coding skills soon?")
     assert resp["routedTo"] == "Bounty Hunter"
-    assert "no live listings were actually fetched" in resp["text"]
+    assert "no live Devpost data made it into this reply" in resp["text"]
     assert "UNVERIFIED" in resp["text"]
     notes = [m for m in channel.recent(200)
              if m.get("from") == "Bounty Hunter"
              and "No live fetch ran this turn" in (m.get("content") or "")]
     assert notes, "war-room fabrication note missing"
+
+
+def test_fetch_ran_but_empty_fabrication_still_corrected(monkeypatch):
+    """Codex #107 r1 MINOR — the flagship real-world path: the user USED a
+    trigger word, the fetch ran but returned [] (Devpost down), and the
+    model fabricated anyway. The correction must fire and its wording must
+    not claim the feeds "only run when you ask" to a user who just
+    asked."""
+    _bh_guard_setup(monkeypatch, _FABRICATED_BH_TEXT, fetch_items=[])
+
+    resp = _send(_client(), "any hackathons worth entering this month?")
+    assert resp["routedTo"] == "Bounty Hunter"
+    assert "no live Devpost data made it into this reply" in resp["text"]
+    assert "came back empty" in resp["text"]
+    assert "only run when you ask" not in resp["text"]
 
 
 def test_injected_listings_get_no_correction(monkeypatch):
@@ -311,7 +326,7 @@ def test_injected_listings_get_no_correction(monkeypatch):
     # Intent word present -> fetch branch runs -> items injected.
     resp = _send(_client(), "any hackathons worth entering this month?")
     assert resp["routedTo"] == "Bounty Hunter"
-    assert "no live listings were actually fetched" not in resp["text"]
+    assert "no live Devpost data made it into this reply" not in resp["text"]
 
 
 def test_honest_fetchless_reply_gets_no_correction(monkeypatch):
@@ -321,7 +336,7 @@ def test_honest_fetchless_reply_gets_no_correction(monkeypatch):
 
     resp = _send(_client(), "what should i do with my coding skills soon?")
     assert resp["routedTo"] == "Bounty Hunter"
-    assert "no live listings were actually fetched" not in resp["text"]
+    assert "no live Devpost data made it into this reply" not in resp["text"]
 
 
 def test_non_task_message_gets_no_suffix(monkeypatch):

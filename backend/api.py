@@ -76,6 +76,11 @@ _BOUNTY_INTENT = re.compile(
 # now" on a turn where no fetch ran. Fire only when BOTH shapes appear —
 # a live-data CLAIM and listing-shaped EVIDENCE — so an honest "I can
 # pull live listings, just ask about hackathons" never trips it.
+# Documented residual (Codex #107 r1): a QUIET fabrication — invented
+# table with no live/fetched claim wording — evades this by design;
+# requiring the claim is what protects legit table-shaped replies
+# (e.g. ranking user-pasted listings). The prompt layer is the only
+# defense for that shape.
 _BH_LIVE_CLAIM = re.compile(
     r"(?i)live\s+(?:data|listings?)|fetched\s+just\s+now|"
     r"listings?\s+fetched|pulling\s+live")
@@ -991,13 +996,18 @@ async def send_message(sid: str, req: Request):
             "Bounty Hunter", "Team",
             "(backend) No live fetch ran this turn — the reply above "
             "claimed live listings; flagged as unverified to the user.")
+        # Codex #107 r1 MINOR — wording covers BOTH causes of a fetchless
+        # turn: intent words missing (fetch never triggered) AND fetch ran
+        # but came back empty (Devpost down — a primary real-world path
+        # into this guard). The old copy ("feeds only run when you ask...")
+        # was false to a user who HAD used the trigger words.
         reply += (
-            "\n\n— Hold on, correction: no live listings were actually "
-            "fetched for this reply (my live feeds only run when you ask "
-            "with words like \"hackathons\", \"bounties\", or \"gigs\"). "
-            "Treat the specific events, prizes, and deadlines above as "
-            "UNVERIFIED. Ask me again with one of those words and I'll "
-            "pull real Devpost listings."
+            "\n\n— Hold on, correction: no live Devpost data made it into "
+            "this reply — the live fetch either didn't trigger or came "
+            "back empty — so treat the specific events, prizes, and "
+            "deadlines above as UNVERIFIED. Ask me with words like "
+            "\"hackathons\", \"bounties\", or \"gigs\" and I'll pull real "
+            "listings."
         )
 
     # Bundle 4 — Pillar ④ Chief auto-trigger. If the user's message carries
