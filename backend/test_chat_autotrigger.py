@@ -299,6 +299,30 @@ def test_classifier_routes_ambiguous_turn_to_specialist(monkeypatch):
     assert triage_receipts, "triage call missing from the receipts ledger"
 
 
+def test_classifier_runs_on_buddys_model(monkeypatch):
+    """Multi-model split — the routing classifier rides BUDDY's config
+    (the fast instruct tier), not Chief's (GLM-5, reasoning): a one-word
+    routing decision gains nothing from reasoning and would cost ~20-30s
+    per ambiguous turn. Chief stays the router in attribution (war-room
+    note + triage receipt); only the engine is Buddy's."""
+    calls = []
+
+    async def fake_timed_chat(cfg, prompt, system="", max_tokens=2000,
+                              retry_on_empty=True):
+        calls.append({"agent": cfg.agent, "system": system})
+        return _FAKE_LLM_TEXT, 7
+
+    monkeypatch.setattr(api, "timed_chat", fake_timed_chat)
+    # Distinct cfg per agent so the classifier's engine is identifiable.
+    monkeypatch.setattr(api, "_model", lambda name: types.SimpleNamespace(
+        agent=name, api_key="k", base_url="http://fake/v1", model=f"m-{name}"))
+
+    _send(_client(), "how is everyone doing over there?")
+    classifier_calls = [c for c in calls if "routing classifier" in c["system"]]
+    assert classifier_calls, "expected the Step-3 classifier to run"
+    assert all(c["agent"] == "Buddy" for c in classifier_calls)
+
+
 def test_classifier_failure_still_falls_back_to_buddy(monkeypatch):
     """#105 — the Buddy fallback survives: a classifier that errors keeps
     the turn alive on the receptionist default."""

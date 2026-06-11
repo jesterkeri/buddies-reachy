@@ -36,9 +36,18 @@ cd frontend && npm install && npm run dev       # :5173, proxies /api -> :3000
 3. `api/hooks.ts findTargetAgent` — always returns Buddy (receptionist); the `@<Agent>` hint rides through to backend triage
 4. `sessionStore.ts` — session active on boot (so ChatRoom canSend is true)
 
-## Models (all 0G, verify strings live on pc.0g.ai)
-Hawk -> GLM-5-FP8 (funded). Radar+Bounty -> gpt-oss-120b. Chief+Buddy -> Qwen3-instruct.
-Reasoning models need max_tokens>=2000.
+## Models (all 0G — verify strings live via `0g-compute-cli inf list-providers`)
+3-tier split (live 2026-06-11): **Hawk -> deepseek-v4-pro** (top coding model on the
+network; reasoning arrives in a separate `reasoning_content` field, content is clean).
+**Chief + Radar -> zai-org/GLM-5-FP8** via the shared `OG_*` vars (no per-agent lines).
+**Buddy + Bounty Hunter -> qwen/qwen3-vl-30b-a3b-instruct** (fast instruct tier).
+The Step-3 triage classifier runs on BUDDY's model for speed; Chief stays the router
+in attribution. Reasoning models need max_tokens>=2000; chat.py retries once on empty
+content (#103). gpt-oss-120b is GONE from the network (2026-06-11) — old plan obsolete.
+Provider gotchas (full notes in Claude memory `reference_0g_provider_endpoint_gotchas`):
+base_url = `<host>/v1/proxy`; the gateway 404s wrong paths AND bad keys identically;
+new providers need one-time `inf acknowledge-provider`; `inf get-secret` needs
+`--duration` to skip its interactive prompt.
 
 **Two supported config modes** (config.py auto-selects):
 - **Router mode (MVP / preferred):** `OG_ROUTER_KEY` + `OG_ROUTER_BASE_URL` once for

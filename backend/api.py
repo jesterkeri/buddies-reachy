@@ -683,28 +683,31 @@ async def send_message(sid: str, req: Request):
     # don't burn a call. Failure or non-matching output keeps Buddy.
     if ambiguous and len(content.strip()) >= triage.MIN_FALLBACK_CONTENT_CHARS:
         try:
-            classifier_cfg = _model("Chief")
-            # #105 — deliberate routing budget (the Codex awareness-r1
-            # carve-out, now exercised). At max_tokens=32 a reasoning model
-            # returns empty near-certainly, so in GLM-only mode the LLM
-            # router NEVER worked: every ambiguous turn fell to Buddy, who
-            # then offered handoffs it can't perform ("want me to nudge
-            # Radar?"). Joshua's product call (smoke section 6): Chief
-            # routes by question type — Buddy is voice + wellness, not the
-            # router. 2000 tokens lets GLM-5 reason and still emit the
-            # one-word choice; the #103 empty-retry rides as a safety net
-            # (a deliberate decision now, not a hidden rider on a tiny
-            # budget). Accepted cost: ~20-30s on ambiguous turns.
+            # #105 + multi-model split — the classifier runs on BUDDY's
+            # model config, not Chief's. Routing is one-word mechanical
+            # output: a reasoning model (Chief is on GLM-5 in the 3-tier
+            # split) gains nothing and costs ~20-30s per ambiguous turn;
+            # Buddy is the receptionist tier and is on the fast instruct
+            # model BY DESIGN (business model: Buddy = voice + wellness,
+            # always the light/cheap tier), so routing lands in ~2s. Chief
+            # REMAINS the router in product terms — the war-room note below
+            # and the triage receipt both attribute to Chief; only the
+            # engine underneath is Buddy's. The 2000-token budget + #103
+            # empty-retry stay as model-agnostic safety nets (harmless on
+            # an instruct model, load-bearing if Buddy's tier ever moves
+            # back to a reasoning model).
+            classifier_cfg = _model("Buddy")
             choice_text, c_latency = await timed_chat(
                 classifier_cfg,
                 triage.build_fallback_prompt(content),
                 system=("You are a routing classifier. Output ONLY one of: "
                         + ", ".join(AGENT_NAMES) + "."),
                 max_tokens=2000)
-            # At a real reasoning budget this call costs real money — it
-            # belongs on the ledger. (No receipt on the except path: a
-            # config error costs nothing and a transport error's spend is
-            # unknowable.)
+            # The triage call costs real money — it belongs on the ledger.
+            # agent="Chief" (whose function this is) with the model string
+            # of whatever engine actually ran it. (No receipt on the except
+            # path: a config error costs nothing and a transport error's
+            # spend is unknowable.)
             receipts.record("Chief", classifier_cfg.model, "ok", c_latency,
                             "triage")
             picked = triage.parse_fallback_choice(choice_text)
