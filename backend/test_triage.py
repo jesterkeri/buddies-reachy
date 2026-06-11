@@ -303,6 +303,23 @@ def test_build_fallback_prompt_lists_all_agents():
     assert "ambiguous user message" in prompt
 
 
+def test_build_fallback_prompt_carries_role_hints():
+    """#108 — names alone misroute on the 30B tier; every canonical agent
+    line must carry its role descriptor."""
+    prompt = triage.build_fallback_prompt("some ambiguous message")
+    assert "- Hawk: code review, security" in prompt
+    assert "- Bounty Hunter: earning opportunities" in prompt
+    assert "- Buddy: wellness" in prompt
+
+
+def test_build_fallback_prompt_custom_agents_render_name_only():
+    """A custom agent list without hints must not KeyError; unknown names
+    render as bare roster lines."""
+    prompt = triage.build_fallback_prompt("msg", agents=["X", "Hawk"])
+    assert "- X\n" in prompt or prompt.count("- X") == 1
+    assert "- Hawk: code review" in prompt
+
+
 def test_parse_fallback_choice_exact_match():
     assert triage.parse_fallback_choice("Hawk") == "Hawk"
 

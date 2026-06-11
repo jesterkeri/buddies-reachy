@@ -188,13 +188,36 @@ def has_temporal_request(content: str) -> bool:
     return bool(_TEMPORAL_RE.search(content))
 
 
+# #108 — one-line role hints for the classifier roster. Names alone carry
+# no routing signal for a small instruct model: live, the 30B tier sent
+# "is this withdraw function safe enough to ship?" to Bounty Hunter
+# ("ship" read as opportunity-flavored). GLM could lean on world knowledge
+# about the names; the light tier needs the roles spelled out. Keys must
+# match AGENT_NAMES; an agent without a hint renders name-only.
+_ROLE_HINTS = {
+    "Chief": "priorities, planning, what to work on first, coordination",
+    "Hawk": "code review, security, audits, bugs, testing, smart contracts, "
+            "anything about whether code is safe or correct",
+    "Radar": "releases, dependency updates, CVEs, docs, ecosystem changes, "
+             "research",
+    "Bounty Hunter": "earning opportunities, hackathons, bounties, gigs, "
+                     "jobs, grants",
+    "Buddy": "wellness, breaks, food, music, mood, small talk, "
+             "anything that fits nobody else",
+}
+
+
 def build_fallback_prompt(content: str, agents: list[str] | None = None) -> str:
     """Compose a classifier prompt for the Step-3 LLM fallback. Return ONE
     line containing the agent name; the parser is strict about format."""
     names = list(agents or AGENT_NAMES)
+    roster = "\n".join(
+        f"- {n}: {_ROLE_HINTS[n]}" if n in _ROLE_HINTS else f"- {n}"
+        for n in names)
     return (
         "You are a triage classifier. Pick exactly ONE of these agents for "
-        f"the user's message: {', '.join(names)}.\n\n"
+        "the user's message:\n"
+        f"{roster}\n\n"
         "Return ONLY the agent's name on a line by itself. No prose, no "
         "punctuation, no explanation.\n\n"
         f"Message:\n{content}\n\n"
