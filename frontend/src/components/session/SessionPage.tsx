@@ -106,8 +106,9 @@ export default function SessionPage() {
                     </ol>
                     <p className="mt-2 pl-4 text-xs font-mono" style={{ color: '#E41937' }}>
                       Avoid classic tokens with the <strong>repo</strong> scope — they grant read/write to ALL your
-                      repositories (private included). A scoped read-only token is worthless to an attacker; a classic
-                      repo-scope token is your whole GitHub account.
+                      repositories (private included). A scoped read-only token is worth little to an attacker — at
+                      worst it can read that one repo until it expires; a classic repo-scope token is your whole
+                      GitHub account.
                     </p>
                   </details>
                 </div>
