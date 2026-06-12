@@ -157,22 +157,45 @@ const GITHUB_COMPARE_FILE_CAP = 300;
 const PR_FILES_PER_PAGE = 100;
 const MAX_PR_FILE_PAGES = 3;             // 300 files max — matches compare cap
 
+// #110 — the PAT is stored SEPARATELY in sessionStorage (cleared when the
+// tab closes), never in localStorage. localStorage persists across restarts
+// forever and is the first place extensions/XSS/malware look; a GitHub
+// token doesn't belong there in plaintext. Cost: after closing the tab the
+// user re-enters the token — the no-token restore path below already
+// handles that honestly (repoConnected=false until they do).
+const TOKEN_KEY = `${STORAGE_KEY}:pat`;
+
 function loadState(): ProjectSessionState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? { ...defaultState(), ...JSON.parse(raw) } : defaultState();
+    const base = raw ? { ...defaultState(), ...JSON.parse(raw) } : defaultState();
+    // Token only ever comes from sessionStorage; a githubToken left in old
+    // localStorage data (pre-#110) is ignored here and scrubbed by the
+    // migration save below.
+    let token = '';
+    try { token = sessionStorage.getItem(TOKEN_KEY) || ''; } catch {}
+    return { ...base, githubToken: token };
   } catch {
     return defaultState();
   }
 }
 
 function saveState(s: ProjectSessionState): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+  const { githubToken, ...rest } = s;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(rest));
+  try {
+    if (githubToken) sessionStorage.setItem(TOKEN_KEY, githubToken);
+    else sessionStorage.removeItem(TOKEN_KEY);
+  } catch {}
 }
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
 let state = loadState();
+// #110 migration scrub — immediately rewrite localStorage WITHOUT the token
+// field, so a plaintext PAT persisted by pre-#110 builds is removed on the
+// first load of this version.
+saveState(state);
 
 // Boot-time hydration from backend (backend is canonical for session config)
 // If backend says connected but localStorage is missing repo data, re-fetch from GitHub.

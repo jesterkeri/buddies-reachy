@@ -87,23 +87,28 @@ export default function SessionPage() {
                 <div className="p-4 border-2" style={{ borderColor: '#1f6feb', backgroundColor: 'rgba(31,111,235,0.08)' }}>
                   <p className="font-display text-sm mb-2" style={{ color: '#1f6feb' }}>HOW IT WORKS</p>
                   <ol className="space-y-2 text-sm font-mono text-white/70 list-decimal pl-4">
-                    <li>Create a <strong style={{ color: '#F9D616' }}>Personal Access Token</strong> on GitHub with <code className="px-1 py-0.5 bg-white/10 text-xs">repo</code> scope</li>
+                    <li>Create a <strong style={{ color: '#F9D616' }}>fine-grained Personal Access Token</strong> on GitHub, scoped to ONE repo, read-only</li>
                     <li>Paste your token and repository URL below</li>
                     <li>Click <strong style={{ color: '#1f6feb' }}>Connect Repo</strong> — Hawk &amp; Radar get read-only access</li>
                     <li>Browse the file tree, pin files for Hawk &amp; Radar to review, and pick a diff source (branch or PR)</li>
                   </ol>
                   <details className="mt-3" open>
                     <summary className="text-xs font-mono cursor-pointer hover:text-white/70" style={{ color: '#1f6feb' }}>
-                      How to create a Personal Access Token
+                      How to create a fine-grained token (safe: single repo, read-only, expires)
                     </summary>
                     <ol className="mt-2 space-y-1.5 pl-4 text-xs font-mono text-white/50 list-decimal">
                       <li>Go to <strong>GitHub.com</strong> &gt; click your avatar &gt; <strong>Settings</strong></li>
-                      <li>Scroll down to <strong>Developer settings</strong> &gt; <strong>Personal access tokens</strong> &gt; <strong>Tokens (classic)</strong></li>
-                      <li>Click <strong>"Generate new token (classic)"</strong></li>
-                      <li>Give it a name like <strong>"Buddies"</strong></li>
-                      <li>Select scope: <strong>repo</strong> (full control of private repositories)</li>
-                      <li>Click <strong>Generate token</strong> and copy it</li>
+                      <li>Scroll down to <strong>Developer settings</strong> &gt; <strong>Personal access tokens</strong> &gt; <strong>Fine-grained tokens</strong></li>
+                      <li>Click <strong>"Generate new token"</strong>, name it like <strong>"Buddies"</strong>, set <strong>Expiration</strong> (7–30 days)</li>
+                      <li>Repository access: <strong>Only select repositories</strong> &gt; pick the ONE repo you want to connect</li>
+                      <li>Repository permissions — set these three to <strong>Read-only</strong>: <strong>Contents</strong>, <strong>Issues</strong>, <strong>Pull requests</strong></li>
+                      <li>Click <strong>Generate token</strong> and copy it (starts with <code className="px-1 bg-white/10">github_pat_</code>)</li>
                     </ol>
+                    <p className="mt-2 pl-4 text-xs font-mono" style={{ color: '#E41937' }}>
+                      Avoid classic tokens with the <strong>repo</strong> scope — they grant read/write to ALL your
+                      repositories (private included). A scoped read-only token is worthless to an attacker; a classic
+                      repo-scope token is your whole GitHub account.
+                    </p>
                   </details>
                 </div>
 
@@ -117,7 +122,7 @@ export default function SessionPage() {
                       type={showToken ? 'text' : 'password'}
                       value={session.githubToken}
                       onChange={(e) => setGithubToken(e.target.value)}
-                      placeholder="ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                      placeholder="github_pat_xxxxxxxxxxxxxxxxxxxx"
                       className="flex-1 px-3 py-2 text-sm font-mono border-2 border-white/15 bg-black/30 text-white placeholder-white/20 focus:outline-none focus:border-[#1f6feb] rounded"
                     />
                     <button
