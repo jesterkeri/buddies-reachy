@@ -17,7 +17,17 @@ export default function AuthGuard({ children }: { children: ReactNode }) {
     // the single source of truth (no build-time flag a TS cast can strip).
     const enter = async (): Promise<AuthIdentity | null> => {
       try { await demoSession(); } catch { /* not a demo backend — ignore */ }
-      try { return await getMe(); } catch { return null; }
+      try {
+        const me = await getMe();
+        // CRITICAL: sync the frontend's stored entity id to the AUTHENTICATED
+        // one. User-scoped endpoints (alerts, memory, tech-profile, AND
+        // session-event which fires the standup) take a user_id param and the
+        // backend 403s it unless it equals the session entity. The wallet flow
+        // syncs this via resetForCanonicalIdentity; the demo flow must too, or
+        // the standup never fires and Alerts/Memory 403.
+        if (me?.entity_id) localStorage.setItem('buddies-entity-id', me.entity_id);
+        return me;
+      } catch { return null; }
     };
     enter().then((id) => { if (active) { setIdentity(id); setLoading(false); } });
     // SELF-HEALING: a 401 anywhere (the task poller after a stray sign-out, or a
