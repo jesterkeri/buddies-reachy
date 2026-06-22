@@ -14,6 +14,7 @@ Both are best-effort and reset on restart. They bound, not eliminate, abuse;
 the real spend ceiling is the wallet's funded balance.
 """
 
+import hashlib
 import os
 import threading
 import time
@@ -43,6 +44,16 @@ def cookie_secure() -> bool:
     """Set BUDDIES_COOKIE_SECURE=1 on the hosted HTTPS deploy so the session
     cookie is Secure; default False keeps local http dev working."""
     return os.environ.get("BUDDIES_COOKIE_SECURE", "0") == "1"
+
+
+def demo_memory_key(auth_secret: str) -> bytes:
+    """#93 — a fixed 32-byte encryption key for the shared demo entity, derived
+    from BUDDIES_AUTH_SECRET so it is STABLE across restarts (on-disk demo data
+    must still decrypt after a redeploy). Seeded into wallet_key so the demo can
+    use the #58 encrypted persistence (tasks/memory/tech-profile) WITHOUT a
+    wallet signature — which is what avoids the wallet-unlock modal a no-wallet
+    demo visitor cannot satisfy."""
+    return hashlib.sha256(b"buddies-demo-memory-key-v1:" + auth_secret.encode("utf-8")).digest()
 
 
 def enabled() -> bool:

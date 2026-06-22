@@ -46,8 +46,14 @@ def test_demo_session_inert_unless_demo_mode() -> None:
         assert resp.status_code == 200
         assert resp.json().get("entity_id") == demo_limits.DEMO_ENTITY
         assert auth.AUTH_COOKIE_NAME in resp.headers.get("set-cookie", "")
+        # #93 — the mint seeds the demo encryption key so #58 persistence works
+        # without a wallet signature (no unlock modal a no-wallet visitor can't satisfy).
+        import wallet_key
+        assert wallet_key.is_unlocked(demo_limits.DEMO_ENTITY)
     finally:
         os.environ.pop("BUDDIES_DEMO", None)
+        import wallet_key
+        wallet_key.clear(demo_limits.DEMO_ENTITY)
 
 
 def test_public_origin_accepts_https(monkeypatch) -> None:

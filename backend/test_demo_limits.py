@@ -88,6 +88,15 @@ def test_demo_identity_constants_are_auth_valid():
     assert re.match(r"^[A-Za-z0-9._-]{1,128}$", demo_limits.DEMO_ENTITY)
 
 
+def test_demo_memory_key_stable_and_32_bytes():
+    k1 = demo_limits.demo_memory_key("secret-A-0123456789abcdef")
+    k2 = demo_limits.demo_memory_key("secret-A-0123456789abcdef")
+    k3 = demo_limits.demo_memory_key("secret-B-0123456789abcdef")
+    assert len(k1) == 32
+    assert k1 == k2          # stable per secret -> on-disk demo data decrypts across restarts
+    assert k1 != k3          # differs per secret
+
+
 def test_over_budget_pre_check_does_not_increment(monkeypatch):
     monkeypatch.setenv("BUDDIES_DEMO_LIMITS", "1")
     monkeypatch.setenv("BUDDIES_DEMO_DAILY_CALL_CAP", "2")

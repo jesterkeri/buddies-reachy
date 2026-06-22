@@ -299,6 +299,18 @@ def _client_ip(req: Request) -> str:
     return req.client.host if req.client else "unknown"
 
 
+def _seed_demo_key() -> None:
+    """#93 — seed the shared-demo entity's encryption key into wallet_key so #58
+    encrypted storage (tasks/memory/tech-profile) works WITHOUT a wallet
+    signature. Idempotent; called at startup AND on each /api/demo/session mint
+    so it survives a logout that evicts the cache. Derived from BUDDIES_AUTH_SECRET
+    -> stable across restarts, so on-disk demo data still decrypts after a redeploy."""
+    wallet_key.cache_key(
+        demo_limits.DEMO_ENTITY,
+        demo_limits.demo_memory_key(_auth_cfg()["secret"]),
+        now_ms=int(time.time() * 1000))
+
+
 def _same_origin(req: Request) -> bool:
     return req.headers.get("origin") == _auth_cfg()["public_origin"]
 
@@ -436,6 +448,7 @@ async def demo_session(req: Request):
     # destructive routes are disabled (see _deny_in_demo).
     if not demo_limits.demo_mode():
         raise HTTPException(404, "not found")
+    _seed_demo_key()  # ensure the demo encryption key is cached (survives logout)
     token = auth.mint_user_token(
         demo_limits.DEMO_WALLET, demo_limits.DEMO_ENTITY, _auth_cfg())
     response = JSONResponse({"entity_id": demo_limits.DEMO_ENTITY, "demo": True})
@@ -2366,6 +2379,7 @@ async def _start_autonomous():
             raise SystemExit(
                 "[demo] BUDDIES_DEMO=1 requires a clean instance, but an enrolled "
                 "owner wallet exists. Deploy the demo on a fresh volume / STORAGE_ROOT.")
+        _seed_demo_key()  # #93 — persistence parity without a wallet signature
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))
     state = auth.ensure_enrollment(conn, cfg.get("owner_env"))
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))
