@@ -22,6 +22,7 @@ _LOCK = threading.Lock()
 _HITS: dict[str, list[float]] = {}   # ip -> ascending monotonic hit times
 _day_key: int | None = None
 _day_count = 0
+_MAX_IP_KEYS = 10000   # hard cap on tracked IP buckets (memory bound)
 
 # #93 shared-demo identity — ONE fixed, no-wallet tenant for the public demo.
 # Judges hit /api/demo/session and ride this entity; the war-room/ledger being
@@ -90,10 +91,17 @@ def check_ip(ip: str, now: float | None = None) -> bool:
         if len(hits) >= limit:
             return False
         hits.append(now)
-        # Bound memory: occasionally drop IP buckets that are fully idle.
-        if len(_HITS) > 10000:
+        # Bound memory even under a flood of distinct in-window IP keys: drop
+        # fully-idle buckets first; if still over the cap, evict the
+        # oldest-touched. Best-effort — per-IP is already best-effort (Vercel
+        # strips the real client IP), so the daily cap is the real spend guard.
+        if len(_HITS) > _MAX_IP_KEYS:
             for k in [k for k, v in _HITS.items() if not v or v[-1] < cutoff]:
                 _HITS.pop(k, None)
+            if len(_HITS) > _MAX_IP_KEYS:
+                oldest = sorted(_HITS, key=lambda k: _HITS[k][-1] if _HITS[k] else 0.0)
+                for k in oldest[:len(_HITS) - _MAX_IP_KEYS]:
+                    _HITS.pop(k, None)
         return True
 
 
@@ -114,6 +122,20 @@ def check_and_count_daily(wall_now: float | None = None) -> bool:
             return False
         _day_count += 1
         return True
+
+
+def over_budget(wall_now: float | None = None) -> bool:
+    """True if today's 0G cap is ALREADY reached, WITHOUT incrementing — a cheap
+    pre-check so a request can return a friendly 'budget reached' reply before
+    doing work. The HARD enforcement is check_and_count_daily at the 0G-call
+    layer (chat.async_chat_once); this is only the nice-UX shortcut."""
+    if not enabled():
+        return False
+    wall_now = time.time() if wall_now is None else wall_now
+    with _LOCK:
+        if _day_key != int(wall_now // 86400):
+            return False   # a new UTC day -> fresh budget
+        return _day_count >= daily_call_cap()
 
 
 def daily_used() -> tuple[int, int]:

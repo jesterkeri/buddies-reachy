@@ -86,3 +86,69 @@ def test_demo_identity_constants_are_auth_valid():
     # would reject the shared-demo session.
     assert re.match(r"^0x[0-9a-f]{40}$", demo_limits.DEMO_WALLET)
     assert re.match(r"^[A-Za-z0-9._-]{1,128}$", demo_limits.DEMO_ENTITY)
+
+
+def test_over_budget_pre_check_does_not_increment(monkeypatch):
+    monkeypatch.setenv("BUDDIES_DEMO_LIMITS", "1")
+    monkeypatch.setenv("BUDDIES_DEMO_DAILY_CALL_CAP", "2")
+    demo_limits._reset_for_tests()
+    day = 300 * 86400 + 1.0
+    assert demo_limits.over_budget(wall_now=day) is False     # nothing counted yet
+    demo_limits.check_and_count_daily(wall_now=day)
+    demo_limits.check_and_count_daily(wall_now=day)
+    assert demo_limits.over_budget(wall_now=day) is True       # cap reached
+    used, _ = demo_limits.daily_used()
+    assert used == 2                                           # over_budget didn't bump
+    monkeypatch.delenv("BUDDIES_DEMO_LIMITS", raising=False)
+    monkeypatch.delenv("BUDDIES_DEMO", raising=False)
+    assert demo_limits.over_budget(wall_now=day) is False      # disabled -> never over
+
+
+def test_hits_map_is_bounded_under_distinct_ip_flood(monkeypatch):
+    monkeypatch.setenv("BUDDIES_DEMO_LIMITS", "1")
+    monkeypatch.setenv("BUDDIES_DEMO_IP_LIMIT", "100")
+    monkeypatch.setenv("BUDDIES_DEMO_IP_WINDOW_SEC", "3600")
+    monkeypatch.setattr(demo_limits, "_MAX_IP_KEYS", 50)
+    demo_limits._reset_for_tests()
+    for i in range(200):                       # 200 distinct, all in-window
+        demo_limits.check_ip(f"ip-{i}", now=1000.0 + i)
+    assert len(demo_limits._HITS) <= 50        # oldest-evicted, never unbounded
+
+
+def test_async_chat_once_gated_per_call_by_daily_cap(monkeypatch):
+    import asyncio
+    import types
+
+    import chat
+
+    monkeypatch.setenv("BUDDIES_DEMO_LIMITS", "1")
+    monkeypatch.setenv("BUDDIES_DEMO_DAILY_CALL_CAP", "1")
+    demo_limits._reset_for_tests()
+
+    calls = {"n": 0}
+
+    class _Completions:
+        async def create(self, **kw):
+            calls["n"] += 1
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content="ok"))])
+
+    class _Chat:
+        completions = _Completions()
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            pass
+        chat = _Chat()
+
+    monkeypatch.setattr(chat, "AsyncOpenAI", _FakeClient)
+    cfg = types.SimpleNamespace(agent="Hawk", api_key="k", base_url="http://x/v1", model="m")
+
+    # 1st call: under cap=1 -> counts + hits the API.
+    out = asyncio.run(chat.async_chat_once(cfg, "hi", retry_on_empty=False))
+    assert out == "ok" and calls["n"] == 1
+    # 2nd call: over budget -> DemoBudgetError BEFORE any API call.
+    import pytest
+    with pytest.raises(chat.DemoBudgetError):
+        asyncio.run(chat.async_chat_once(cfg, "hi", retry_on_empty=False))
+    assert calls["n"] == 1   # the blocked call never reached the model

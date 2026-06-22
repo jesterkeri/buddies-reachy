@@ -759,7 +759,11 @@ async def send_message(sid: str, req: Request):
     if not demo_limits.check_ip(_client_ip(req)):
         return JSONResponse(status_code=429, content={
             "error": "rate limit reached — please slow down and try again in a minute"})
-    if not demo_limits.check_and_count_daily():
+    # Soft pre-check (no increment): a friendly Buddy reply when the budget is
+    # already spent. The HARD per-0G-call cap lives in chat.async_chat_once
+    # (Codex #93 r1 CRITICAL: a single turn spends 2-4 calls + /tasks/resume and
+    # the summarizer bypass this route entirely — so the real gate is per-call).
+    if demo_limits.over_budget():
         return {"agentResponse": {
             "text": ("The team has reached today's demo budget, a cap that keeps "
                      "this public demo from overspending on 0G. Please try again "
@@ -2338,6 +2342,16 @@ async def _auth_retention_worker() -> None:
 async def _start_autonomous():
     cfg = _auth_cfg()
     conn = auth.get_conn()
+    # #93 (Codex r1 MAJOR) — demo mode must run on a DEDICATED clean instance.
+    # The war-room / ledger / agent-state are process-global, so if a REAL owner
+    # has used this process/registry, a no-wallet demo visitor could read the
+    # owner's global feed. Refuse to start demo mode where a real owner exists.
+    if demo_limits.demo_mode():
+        _existing_owner = auth.owner(conn)
+        if _existing_owner and str(_existing_owner.get("wallet", "")).lower() != demo_limits.DEMO_WALLET:
+            raise SystemExit(
+                "[demo] BUDDIES_DEMO=1 requires a clean instance, but an enrolled "
+                "owner wallet exists. Deploy the demo on a fresh volume / STORAGE_ROOT.")
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))
     state = auth.ensure_enrollment(conn, cfg.get("owner_env"))
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))

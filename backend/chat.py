@@ -16,9 +16,17 @@ from openai import (
 )
 
 from config import ModelConfig
+import demo_limits
 
 
 class ChatError(Exception):
+    pass
+
+
+class DemoBudgetError(ChatError):
+    """#93 — raised when the public demo's daily 0G call cap is reached.
+    Subclasses ChatError so existing `except ChatError` handlers degrade
+    gracefully instead of 500-ing."""
     pass
 
 
@@ -60,6 +68,12 @@ async def async_chat_once(
     messages.append({"role": "user", "content": prompt})
 
     async def attempt(budget: int) -> str:
+        # #93 — count + gate EVERY real 0G call at the lowest layer so the public
+        # demo's daily budget can't be bypassed by multi-call turns, /tasks/resume,
+        # or the summarizer. Inert unless demo/limits on; over budget -> no API
+        # call (the increment only happens when the call is allowed to proceed).
+        if not demo_limits.check_and_count_daily():
+            raise DemoBudgetError(f"{cfg.agent}: demo daily 0G budget reached")
         try:
             resp = await client.chat.completions.create(
                 model=cfg.model, messages=messages, max_tokens=budget,
