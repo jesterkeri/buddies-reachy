@@ -49,9 +49,15 @@ def fetch_devpost_result(limit: int = 8, timeout: float = 8.0) -> dict:
         if not isinstance(raw, list):
             return {"ok": False, "items": [], "error": "devpost payload had no hackathons list"}
 
+        rows = raw[:limit]
         out: list[dict] = []
-        for h in raw[:limit]:
+        for h in rows:
             if not isinstance(h, dict):
+                continue
+            title = str(h.get("title") or "").strip()
+            url = str(h.get("url") or "")
+            # A row with neither a title nor a URL is not a usable listing.
+            if not title and not url.strip():
                 continue
             themes_raw = h.get("themes")
             themes = []
@@ -62,13 +68,20 @@ def fetch_devpost_result(limit: int = 8, timeout: float = 8.0) -> dict:
                         if isinstance(name, str):
                             themes.append(name)
             out.append({
-                "title": str(h.get("title") or "").strip(),
-                "url": str(h.get("url") or ""),
+                "title": title,
+                "url": url,
                 "prize": _strip_html(h.get("prize_amount") if isinstance(h.get("prize_amount"), str) else ""),
                 "deadline": str(h.get("submission_period_dates") or "").strip(),
                 "themes": themes,
                 "open_state": str(h.get("open_state") or ""),
             })
+        # Codex #109 code-r1 MAJOR — a 200 whose hackathons list is NON-empty but
+        # yields zero usable listings is a format change / garbage feed, NOT a
+        # legitimately empty board (that is hackathons: []). Mark it not-ok so the
+        # background loop never lights the badge on a broken feed.
+        if rows and not out:
+            return {"ok": False, "items": [],
+                    "error": "devpost returned rows but no usable listings (format change?)"}
         return {"ok": True, "items": out, "error": ""}
     except Exception as exc:
         # Network blip, format change, parse failure — a broken feed. The chat
