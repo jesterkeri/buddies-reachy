@@ -26,6 +26,23 @@ export async function getMe(): Promise<AuthIdentity> {
   return apiJson('/api/auth/me');
 }
 
+/**
+ * #93 shared-demo: true when this is the no-wallet public demo build
+ * (VITE_BUDDIES_DEMO=1, baked at build time). The backend's /api/demo/session
+ * 404s unless the SERVER is also in demo mode, so a demo-build frontend pointed
+ * at a normal single-owner backend simply falls back to the login screen.
+ * Read defensively so it compiles with or without vite/client env typings.
+ */
+export function isDemoMode(): boolean {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
+  return env.VITE_BUDDIES_DEMO === '1';
+}
+
+/** Mint the shared-demo session cookie (no wallet, no signature). */
+export async function demoSession(): Promise<{ entity_id: string; demo: boolean }> {
+  return apiJson('/api/demo/session', { method: 'POST', body: '{}' });
+}
+
 export async function logout(): Promise<void> {
   await apiJson('/api/auth/logout', { method: 'POST', body: '{}' });
 }
