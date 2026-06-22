@@ -37,6 +37,7 @@ echo "set BUDDIES_AUTH_SECRET   (fresh, 32 bytes)"
 [ -f "$ENV_FILE" ] || { echo "ERROR: $ENV_FILE not found — run from the repo root."; exit 1; }
 count=0
 while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%$'\r'}"          # strip a trailing CR (Windows CRLF .env)
   case "$line" in
     OG_*=*) ;;          # only OG_ assignments; skips comments + blanks
     *) continue ;;
