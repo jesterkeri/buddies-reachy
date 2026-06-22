@@ -17,8 +17,14 @@ set -euo pipefail
 
 ENV_FILE="backend/.env"
 
+# Link THIS shell/dir to the project. The link is per-shell and may not carry
+# over from another session, so do it here. These IDs only identify the project
+# (buddies-reachy-demo / production / buddies-backend) — they are NOT secret;
+# your railway auth is still required to use them.
+railway link -p caf35143-f8ba-4348-8105-3e0ecb3041ff -e 7af6ae94-fcaa-40be-855b-ada0d9dcb6f9 -s d6d5e0e8-c3f2-4986-bd95-3aad23ccbfc8 -w "jesterkeri's Projects" >/dev/null 2>&1 || true
+
 echo "Railway target:"
-railway status 2>/dev/null | sed -n '1,4p' || { echo "Not linked — run 'railway link' first."; exit 1; }
+railway status 2>/dev/null | sed -n '1,4p' || { echo "Not linked — link failed; run 'railway link' manually."; exit 1; }
 echo
 
 # 1) Fresh auth secret (generated locally, never printed).
