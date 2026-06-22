@@ -69,7 +69,16 @@ def load_model_config(agent_name: str) -> ModelConfig:
     etc.) with shared OG_* as the legacy default.
     """
     s = _slug(agent_name)
-    model = _env(f"OG_MODEL_{s}", "OG_MODEL")
+    # #93 demo/ops remap: OG_ALIAS_<AGENT>=<OTHER_AGENT> resolves THIS agent's
+    # creds from <OTHER>'s env vars — used to route an agent onto a WORKING
+    # provider when its own is down (e.g. Chief/Radar's GLM-5 endpoint 404ing,
+    # set OG_ALIAS_CHIEF=BUDDY / OG_ALIAS_RADAR=BUDDY to borrow the qwen creds).
+    # The agent NAME is unchanged (UI + attribution stay "Chief"/"Radar"); only
+    # the key/base_url/model lookup uses the alias slug. The value is an agent
+    # name, not a secret.
+    alias = _env(f"OG_ALIAS_{s}")
+    rs = _slug(alias) if alias else s
+    model = _env(f"OG_MODEL_{rs}", "OG_MODEL")
 
     # Router mode — preferred for MVP.
     router_key = _env("OG_ROUTER_KEY")
@@ -85,8 +94,8 @@ def load_model_config(agent_name: str) -> ModelConfig:
                            base_url=router_url, model=model)
 
     # Direct SDK mode (legacy).
-    api_key = _env(f"OG_KEY_{s}", "OG_KEY")
-    base_url = _env(f"OG_BASE_URL_{s}", "OG_BASE_URL")
+    api_key = _env(f"OG_KEY_{rs}", "OG_KEY")
+    base_url = _env(f"OG_BASE_URL_{rs}", "OG_BASE_URL")
     missing = [n for n, v in
                [("key", api_key), ("base_url", base_url), ("model", model)]
                if not v]
