@@ -13,6 +13,7 @@ import uuid
 import alerts
 import channel
 import dep_identity
+import receipts
 import scan_status
 import tech_profile
 import triggers
@@ -866,6 +867,17 @@ async def run_scan(user_id: str, scan_id: str, frozen_queries: list[dict],
                     f"CRITICAL: {result['new_critical']} new OSV advisories require review in the ALERTS tab.")
                 await triggers.evaluate(msg, resolve_model)
         scan_status.update(scan_id, status=result["status"], summary=result, finished=True)
+        # #109 Part A — Radar did real background work; light its #106 activity
+        # badge WITHOUT touching the 0G LEDGER (a scan makes no inference call).
+        # Only on "completed": opted_out / consent_drift / failed must not read
+        # as a healthy green. Placed here, after the user_lock block has exited
+        # (:858-860) and after audit + scan_status bookkeeping, so the receipts
+        # leaf-lock is never taken while holding user_lock / _profile_lock.
+        if result.get("status") == "completed":
+            receipts.health_ping(
+                "Radar", kind="watch", activity="osv",
+                detail=f"{result.get('alerts_total', 0)} advisories, "
+                       f"{result.get('new_critical', 0)} new critical")
         return result
     except Exception as exc:
         scan_status.update(scan_id, status="failed", error=str(exc), finished=True)

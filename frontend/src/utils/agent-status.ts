@@ -135,7 +135,13 @@ export function getAgentLiveInfo(
     // kind included (Codex #106 NIT) so a triage receipt on Chief reads
     // "ok • triage • qwen..." instead of looking like a wrong-model bug
     // (the classifier deliberately runs on Buddy's engine, #105).
-    const detail = `Last call ok • ${health.kind} • ${health.model} • ${formatAge(age)}`;
+    // #109 — a background activity ping (Radar OSV scan, Bounty Hunter Devpost
+    // sweep) carries an `activity` label and NO model: it made no 0G inference
+    // call. Show it as proof-of-life without calling a scan a model. A real
+    // inference receipt still renders kind + the model that answered.
+    const detail = health.model
+      ? `Last 0G call ok • ${health.kind} • ${health.model} • ${formatAge(age)}`
+      : `Last background activity • ${health.activity || health.kind} • ${formatAge(age)}`;
     if (age > HEALTH_FRESH_MS) {
       return { state: base.state, label: 'STALE', color: '#9CA3AF', detail };
     }

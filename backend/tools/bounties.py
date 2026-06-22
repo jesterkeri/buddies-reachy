@@ -26,10 +26,15 @@ def _strip_html(s: str | None) -> str:
     return _HTML_TAG.sub("", s).strip()
 
 
-def fetch_devpost(limit: int = 8, timeout: float = 8.0) -> list[dict]:
-    """Return up to `limit` open hackathons from Devpost, each with title, url,
-    prize, deadline, themes, open_state. Empty list on ANY failure (network,
-    parse, format change) — caller's TOOL_HONESTY fallback handles it."""
+def fetch_devpost_result(limit: int = 8, timeout: float = 8.0) -> dict:
+    """#109 — status-bearing fetch: `{"ok": bool, "items": list, "error": str}`.
+
+    The background bounty loop needs to tell "the feed refreshed and there's
+    nothing new" (ok, items=[]) apart from "the feed is broken" (not ok), so it
+    never green-lights a dead Devpost feed (r1-#3). A network/parse exception OR
+    an unexpected payload shape is `ok=False`; a clean parse (even of zero
+    hackathons) is `ok=True`. `fetch_devpost()` keeps its list-or-[] contract by
+    returning `["items"]`, so the request-triggered chat path is unchanged."""
     try:
         req = urllib.request.Request(
             f"{_URL}?per_page={limit}",
@@ -39,10 +44,10 @@ def fetch_devpost(limit: int = 8, timeout: float = 8.0) -> list[dict]:
             data = json.loads(r.read())
 
         if not isinstance(data, dict):
-            return []
+            return {"ok": False, "items": [], "error": "devpost payload was not an object"}
         raw = data.get("hackathons")
         if not isinstance(raw, list):
-            return []
+            return {"ok": False, "items": [], "error": "devpost payload had no hackathons list"}
 
         out: list[dict] = []
         for h in raw[:limit]:
@@ -64,11 +69,19 @@ def fetch_devpost(limit: int = 8, timeout: float = 8.0) -> list[dict]:
                 "themes": themes,
                 "open_state": str(h.get("open_state") or ""),
             })
-        return out
-    except Exception:
-        # Malformed payload, network blip, format change — degrade silently;
-        # the agent's TOOL_HONESTY suffix handles the "no live data" path.
-        return []
+        return {"ok": True, "items": out, "error": ""}
+    except Exception as exc:
+        # Network blip, format change, parse failure — a broken feed. The chat
+        # path degrades silently (TOOL_HONESTY); the background loop reads
+        # ok=False so it does NOT light the badge.
+        return {"ok": False, "items": [], "error": str(exc)[:200]}
+
+
+def fetch_devpost(limit: int = 8, timeout: float = 8.0) -> list[dict]:
+    """Return up to `limit` open hackathons from Devpost, each with title, url,
+    prize, deadline, themes, open_state. Empty list on ANY failure (network,
+    parse, format change) — caller's TOOL_HONESTY fallback handles it."""
+    return fetch_devpost_result(limit=limit, timeout=timeout)["items"]
 
 
 def format_listings(items: list[dict]) -> str:

@@ -27,11 +27,12 @@ export interface ChatMessage {
 }
 
 export interface AgentHealth {
-  status: string; // "ok" | "error" — outcome of the agent's last 0G call
-  model: string;
+  status: string; // "ok" | "error" — outcome of the agent's last 0G call OR background activity
+  model?: string; // present for a real 0G inference; absent for a #109 background activity ping
   kind: string;
   at: number;
   reason?: string;
+  activity?: string; // #109 — background work label ("devpost", "osv") when there's no model
 }
 
 export interface AgentState {

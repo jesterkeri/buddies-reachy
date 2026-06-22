@@ -12,16 +12,16 @@ import channel
 
 _SESSION_START = time.time()
 
+# #109 r1-#8 — the canned "Bounty Hunter" ambient post is removed; the real
+# bounty_loop (interval Devpost sweep) now owns Bounty Hunter's background
+# activity. Chief's standup-check stub is out of #109 scope, left as-is.
 _CANNED = {
-    "Bounty Hunter": [
-        "Devpost watch is ready. Ask me to fetch live hackathons when you want a ranked list.",
-    ],
     "Chief": [
         "Standup check: reviewing priorities and waiting on the next team signal.",
     ],
 }
 
-_INTERVALS = {"Bounty Hunter": 95, "Chief": 130}
+_INTERVALS = {"Chief": 130}
 
 
 async def _ambient_loop(agent: str, items: list[str], interval: float,

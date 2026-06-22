@@ -46,6 +46,7 @@ import alerts
 import tasks as task_store
 import scan_status
 import watch_loop
+import bounty_loop
 import watch_subscriptions
 import auth
 import wallet_key
@@ -1232,9 +1233,13 @@ async def get_states():
     for item in AGENT_STATE.values():
         row = dict(item)
         r = last.get(item["agentName"])
+        # #109 r2-#5 — a health_ping entry (background activity) has NO `model`,
+        # so r["model"] would KeyError here. Use r.get and surface `activity`
+        # so the frontend can render "background activity" instead of a model.
         row["health"] = ({
-            "status": r["status"], "model": r["model"], "kind": r["kind"],
+            "status": r["status"], "model": r.get("model"), "kind": r["kind"],
             "at": r["timestamp"], "reason": r.get("reason", ""),
+            "activity": r.get("activity"),
         } if r else None)
         out.append(row)
     return {"data": out}
@@ -2317,6 +2322,10 @@ async def _start_autonomous():
     # (boot recovery alone leaves a failed finalize stuck until restart).
     asyncio.create_task(_pending_retry_worker())
     watch_loop.start_scheduler(_STOP, _model)
+    # #109 Part B — Bounty Hunter interval Devpost sweep (work-first, no 0G
+    # spend on the timer). Gated by BUDDIES_AUTONOMOUS=1 + BUDDIES_BOUNTY!=0.
+    if bounty_loop.start(_STOP) is not None:
+        print("[buddies] bounty loop running (Devpost interval sweep)")
 
 
 async def run():
