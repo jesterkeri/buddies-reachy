@@ -4,15 +4,15 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/api/:path*", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/api/:path*" },
-    { "source": "/session-event", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/session-event" },
-    { "source": "/session", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/session" },
-    { "source": "/session/:path*", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/session/:path*" },
-    { "source": "/tasks", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/tasks" },
-    { "source": "/tasks/:path*", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/tasks/:path*" },
-    { "source": "/config", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/config" },
-    { "source": "/config/:path*", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/config/:path*" },
-    { "source": "/onboarding", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/onboarding" },
-    { "source": "/autonomous-messages", "destination": "https://REPLACE_WITH_RAILWAY_BACKEND_URL/autonomous-messages" }
+    { "source": "/api/:path*", "destination": "https://buddies-backend-production.up.railway.app/api/:path*" },
+    { "source": "/session-event", "destination": "https://buddies-backend-production.up.railway.app/session-event" },
+    { "source": "/session", "destination": "https://buddies-backend-production.up.railway.app/session" },
+    { "source": "/session/:path*", "destination": "https://buddies-backend-production.up.railway.app/session/:path*" },
+    { "source": "/tasks", "destination": "https://buddies-backend-production.up.railway.app/tasks" },
+    { "source": "/tasks/:path*", "destination": "https://buddies-backend-production.up.railway.app/tasks/:path*" },
+    { "source": "/config", "destination": "https://buddies-backend-production.up.railway.app/config" },
+    { "source": "/config/:path*", "destination": "https://buddies-backend-production.up.railway.app/config/:path*" },
+    { "source": "/onboarding", "destination": "https://buddies-backend-production.up.railway.app/onboarding" },
+    { "source": "/autonomous-messages", "destination": "https://buddies-backend-production.up.railway.app/autonomous-messages" }
   ]
 }

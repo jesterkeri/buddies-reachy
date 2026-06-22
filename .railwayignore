@@ -1,0 +1,15 @@
+# Railway upload ignore. The file-walker prunes these BEFORE reading them, which
+# avoids the "Access is denied (os error 5)" on the locked pytest-temp dirs, and
+# keeps the upload lean. The backend image only needs backend/ + sidecar/ +
+# Dockerfile/Caddyfile/start.sh; the frontend is deployed separately on Vercel.
+.pytest_cache/
+.pytest-tmp-*/
+.venv/
+**/__pycache__/
+**/node_modules/
+.git/
+frontend/
+.env
+*.env
+DONE.md
+TASKS.md
