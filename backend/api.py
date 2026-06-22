@@ -47,6 +47,7 @@ import tasks as task_store
 import scan_status
 import watch_loop
 import bounty_loop
+import demo_limits
 import watch_subscriptions
 import auth
 import wallet_key
@@ -137,6 +138,9 @@ _PUBLIC_CORE_PATHS = {
     "/api/auth/bootstrap",
     "/api/auth/nonce",
     "/api/auth/login",
+    # #93 shared-demo: no-wallet entry. Only does anything when BUDDIES_DEMO=1
+    # (the handler 404s otherwise), so it's inert in normal single-owner mode.
+    "/api/demo/session",
 }
 _DEVICE_CORE_PATHS = {
     "/api/messaging/sessions",
@@ -145,6 +149,7 @@ _DEVICE_CORE_PATHS = {
 }
 _BODY_CAPS = {
     ("POST", "/api/auth/login"): 8 * 1024,
+    ("POST", "/api/demo/session"): 1024,
     ("POST", "/api/auth/logout"): 1024,
     ("POST", "/api/admin/devices"): 8 * 1024,
     ("POST", "/api/reachy/speak"): 64 * 1024,
@@ -273,6 +278,27 @@ def _require_owner_entity(req: Request, user_id: str) -> str:
     return entity_id
 
 
+def _deny_in_demo() -> None:
+    """#93 — in the public shared demo, destructive/admin actions are off so a
+    visitor can't wipe the shared war-room, forget memory, or mint/revoke device
+    tokens. No-op in normal single-owner mode."""
+    if demo_limits.demo_mode():
+        raise HTTPException(403, "this action is disabled in the public demo")
+
+
+def _client_ip(req: Request) -> str:
+    """Best-effort client IP for the demo per-IP limiter — the leftmost
+    X-Forwarded-For hop, else the socket peer. NOTE (#93): behind Vercel's
+    rewrite the real client IP may not survive (Vercel overwrites XFF), so the
+    GLOBAL daily cap is the primary spend guard; per-IP is best-effort."""
+    xff = req.headers.get("x-forwarded-for", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return req.client.host if req.client else "unknown"
+
+
 def _same_origin(req: Request) -> bool:
     return req.headers.get("origin") == _auth_cfg()["public_origin"]
 
@@ -394,6 +420,31 @@ async def auth_login(req: Request):
         httponly=True,
         samesite="lax",
         secure=False,
+        path="/",
+        max_age=12 * 60 * 60,
+    )
+    return response
+
+
+@core_app.post("/api/demo/session")
+async def demo_session(req: Request):
+    # #93 shared-demo: a no-wallet entry that mints a session for the ONE shared
+    # demo entity (demo_limits.DEMO_ENTITY). 404 (inert) unless BUDDIES_DEMO=1,
+    # so a normal single-owner deployment never exposes it. The shared war-room /
+    # ledger is BY DESIGN here — there is exactly one tenant, so the multi-tenant
+    # audit holes do not apply. Spend caps are force-on in demo mode and the
+    # destructive routes are disabled (see _deny_in_demo).
+    if not demo_limits.demo_mode():
+        raise HTTPException(404, "not found")
+    token = auth.mint_user_token(
+        demo_limits.DEMO_WALLET, demo_limits.DEMO_ENTITY, _auth_cfg())
+    response = JSONResponse({"entity_id": demo_limits.DEMO_ENTITY, "demo": True})
+    response.set_cookie(
+        auth.AUTH_COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=demo_limits.cookie_secure(),
         path="/",
         max_age=12 * 60 * 60,
     )
@@ -596,6 +647,7 @@ async def _wrong_key_handler(_req: Request, exc: WrongKey):
 
 @core_app.post("/api/admin/devices")
 async def admin_mint_device(req: Request):
+    _deny_in_demo()
     wallet, entity_id, _ = _require_auth(req)
     body = await _json_body(req)
     try:
@@ -613,12 +665,14 @@ async def admin_mint_device(req: Request):
 
 @core_app.get("/api/admin/devices")
 async def admin_list_devices(req: Request):
+    _deny_in_demo()
     _require_auth(req)
     return {"devices": auth.list_devices(auth.get_conn())}
 
 
 @core_app.delete("/api/admin/devices/{jti}")
 async def admin_revoke_device(req: Request, jti: str):
+    _deny_in_demo()
     _require_auth(req)
     try:
         memory._validate_id(jti, kind="jti")
@@ -697,6 +751,22 @@ async def send_message(sid: str, req: Request):
         raise HTTPException(403, "session belongs to another identity")
     if typ == "device" and session.get("deviceJti") != claims["jti"]:
         raise HTTPException(403, "session belongs to another device")
+
+    # #93 demo abuse controls (inert unless BUDDIES_DEMO / BUDDIES_DEMO_LIMITS):
+    # per-IP rate limit first (cheap), then the process-wide daily 0G budget so a
+    # public demo can't drain the funded wallet. A friendly Buddy reply on the
+    # cap path — distinct from a 0G ERROR (keeps the #106 badge semantics clean).
+    if not demo_limits.check_ip(_client_ip(req)):
+        return JSONResponse(status_code=429, content={
+            "error": "rate limit reached — please slow down and try again in a minute"})
+    if not demo_limits.check_and_count_daily():
+        return {"agentResponse": {
+            "text": ("The team has reached today's demo budget, a cap that keeps "
+                     "this public demo from overspending on 0G. Please try again "
+                     "tomorrow, or run it locally for unlimited use."),
+            "responseId": f"resp-{uuid.uuid4().hex[:10]}",
+            "actualAgent": "Buddy",
+        }}
 
     # P1.3 write-ahead: record the user's turn before any LLM work.
     pending_log.append_current("chat_user", {"content": content, "session_id": sid})
@@ -1260,6 +1330,7 @@ async def delete_session(req: Request, session_id: str, user_id: str = ""):
     the remote tombstone lands when `drain_pending_tombstones` next runs (boot +
     5-min timer, P1.5).
     """
+    _deny_in_demo()  # #93 — no forgetting the shared demo's memory
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
     _require_owner_entity(req, user_id)
@@ -1762,6 +1833,9 @@ async def memory_recall(req: Request, user_id: str = ""):
 
 @core_app.post("/api/director/run")
 async def director_run():
+    # #93 — the director globally clears the war-room + spams scripted beats +
+    # burns 0G; in the shared demo any visitor could fire it. Off in demo mode.
+    _deny_in_demo()
     # Kicks off the scripted demo scene; returns immediately, plays out async.
     if director.is_running():
         return {"started": False, "reason": "already running"}

@@ -1,0 +1,130 @@
+"""#93 — abuse controls for the PUBLIC hosted demo.
+
+Two in-memory, single-process guards (the demo runs one uvicorn worker), both
+gated by `BUDDIES_DEMO_LIMITS=1` so local single-tenant dev is unaffected:
+
+  - `check_ip(ip)` — a per-IP sliding-window rate limit on spend paths, so one
+    visitor (or a bot) can't hammer the agents. Over budget -> caller 429s.
+  - `check_and_count_daily()` — a process-wide ceiling on REAL 0G calls per UTC
+    day, so a public demo can't drain the funded wallet. Over budget -> caller
+    refuses the model call with a friendly "demo budget reached" message (NOT a
+    0G error — keep it distinct from the #106 ERROR badge semantics).
+
+Both are best-effort and reset on restart. They bound, not eliminate, abuse;
+the real spend ceiling is the wallet's funded balance.
+"""
+
+import os
+import threading
+import time
+
+_LOCK = threading.Lock()
+_HITS: dict[str, list[float]] = {}   # ip -> ascending monotonic hit times
+_day_key: int | None = None
+_day_count = 0
+
+# #93 shared-demo identity — ONE fixed, no-wallet tenant for the public demo.
+# Judges hit /api/demo/session and ride this entity; the war-room/ledger being
+# shared is BY DESIGN (one demo space), so the multi-tenant audit holes don't
+# apply. The demo never signs, so DEMO_WALLET is just a valid-format placeholder
+# (all-lowercase to pass _validate_wallet without tripping the EIP-55 check).
+DEMO_ENTITY = "ent-demo"
+DEMO_WALLET = "0x00000000000000000000000000000000deadbeef"
+
+
+def demo_mode() -> bool:
+    """#93 — public shared-demo mode: no-wallet /api/demo/session entry,
+    destructive routes disabled, spend caps forced on. Off by default."""
+    return os.environ.get("BUDDIES_DEMO", "0") == "1"
+
+
+def cookie_secure() -> bool:
+    """Set BUDDIES_COOKIE_SECURE=1 on the hosted HTTPS deploy so the session
+    cookie is Secure; default False keeps local http dev working."""
+    return os.environ.get("BUDDIES_COOKIE_SECURE", "0") == "1"
+
+
+def enabled() -> bool:
+    # Demo mode ALWAYS forces the caps on — a public demo must be protected.
+    return os.environ.get("BUDDIES_DEMO_LIMITS", "0") == "1" or demo_mode()
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
+def per_ip_limit() -> int:
+    return _int_env("BUDDIES_DEMO_IP_LIMIT", 20)          # hits per window
+
+
+def per_ip_window_sec() -> int:
+    return _int_env("BUDDIES_DEMO_IP_WINDOW_SEC", 60)
+
+
+def daily_call_cap() -> int:
+    return _int_env("BUDDIES_DEMO_DAILY_CALL_CAP", 2000)  # real 0G calls / UTC day
+
+
+def check_ip(ip: str, now: float | None = None) -> bool:
+    """Record a hit for `ip`; return True if it is within its window budget,
+    False if it has exceeded the per-IP rate limit (caller should return 429).
+    No-op (always True) when BUDDIES_DEMO_LIMITS is off."""
+    if not enabled():
+        return True
+    now = time.monotonic() if now is None else now
+    window = per_ip_window_sec()
+    limit = per_ip_limit()
+    cutoff = now - window
+    key = ip or "unknown"
+    with _LOCK:
+        hits = _HITS.get(key)
+        if hits is None:
+            hits = []
+            _HITS[key] = hits
+        while hits and hits[0] < cutoff:   # drop times outside the window
+            hits.pop(0)
+        if len(hits) >= limit:
+            return False
+        hits.append(now)
+        # Bound memory: occasionally drop IP buckets that are fully idle.
+        if len(_HITS) > 10000:
+            for k in [k for k, v in _HITS.items() if not v or v[-1] < cutoff]:
+                _HITS.pop(k, None)
+        return True
+
+
+def check_and_count_daily(wall_now: float | None = None) -> bool:
+    """Return True (and increment) if a real 0G call is allowed under today's
+    cap; False if the daily budget is spent. No-op (always True) when off."""
+    global _day_key, _day_count
+    if not enabled():
+        return True
+    wall_now = time.time() if wall_now is None else wall_now
+    cap = daily_call_cap()
+    with _LOCK:
+        day = int(wall_now // 86400)
+        if _day_key != day:
+            _day_key = day
+            _day_count = 0
+        if _day_count >= cap:
+            return False
+        _day_count += 1
+        return True
+
+
+def daily_used() -> tuple[int, int]:
+    """(calls today, cap) — for an honest 'budget reached' message / health."""
+    with _LOCK:
+        return _day_count, daily_call_cap()
+
+
+def _reset_for_tests() -> None:
+    global _day_key, _day_count
+    with _LOCK:
+        _HITS.clear()
+        _day_key = None
+        _day_count = 0

@@ -21,11 +21,33 @@ def test_body_caps_complete() -> None:
 
 
 def test_only_auth_bootstrap_nonce_login_are_public() -> None:
+    # #93 — /api/demo/session joins the public set so the middleware lets the
+    # no-wallet demo entry through, but the handler 404s unless BUDDIES_DEMO=1,
+    # so it is inert in a normal single-owner deployment.
     assert api._PUBLIC_CORE_PATHS == {
         "/api/auth/bootstrap",
         "/api/auth/nonce",
         "/api/auth/login",
+        "/api/demo/session",
     }
+
+
+def test_demo_session_inert_unless_demo_mode() -> None:
+    import demo_limits
+    client = TestClient(api.core_app)
+    origin = {"Origin": "http://localhost:5173"}  # public-path POST needs same-origin
+    os.environ.pop("BUDDIES_DEMO", None)
+    try:
+        # Off by default -> handler 404s, no session minted.
+        assert client.post("/api/demo/session", headers=origin).status_code == 404
+        # On -> mints a shared-demo session cookie for the fixed demo entity.
+        os.environ["BUDDIES_DEMO"] = "1"
+        resp = client.post("/api/demo/session", headers=origin)
+        assert resp.status_code == 200
+        assert resp.json().get("entity_id") == demo_limits.DEMO_ENTITY
+        assert auth.AUTH_COOKIE_NAME in resp.headers.get("set-cookie", "")
+    finally:
+        os.environ.pop("BUDDIES_DEMO", None)
 
 
 def test_route_auth_matrix() -> None:
