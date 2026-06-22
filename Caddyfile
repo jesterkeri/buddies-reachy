@@ -8,9 +8,14 @@
 # the backend's per-IP limiter is best-effort and the global daily 0G cap is the
 # primary spend guard.
 
-:{$PORT} {
+# Global options block: auto_https is a GLOBAL directive (Railway terminates TLS
+# at its edge, so Caddy serves plaintext HTTP on $PORT). It MUST live here, not
+# inside the site block, or Caddy fails to load the config.
+{
 	auto_https off
+}
 
+:{$PORT} {
 	# Core app (FastAPI :3000): REST API + Socket.IO transport.
 	@core path /api/* /socket.io/*
 	reverse_proxy @core 127.0.0.1:3000 {

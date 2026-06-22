@@ -29,7 +29,7 @@ from config import CORE_PORT, CONFIG_PORT, load_model_config
 from agents import AGENTS
 from agents.prompts import SYSTEM_PROMPTS, AGENT_NAMES, RELAY_TEMPLATE, \
     system_with_clock
-from chat import timed_chat, ChatError
+from chat import timed_chat, ChatError, DemoBudgetError
 import triage
 import triggers
 import channel
@@ -1036,6 +1036,20 @@ async def send_message(sid: str, req: Request):
                     system=system_with_clock("Buddy"), max_tokens=600)
                 receipts.record("Buddy", buddy_cfg.model, "ok", r_latency, "relay")
                 _set_state("Buddy", "idle")
+    except DemoBudgetError:
+        # #93 (Codex r2 MINOR) — the daily 0G budget was crossed mid-turn (after
+        # send_message's soft pre-check). Return the friendly budget reply and
+        # record NO error receipt: no inference ran, so the #106 badge + the 0G
+        # LEDGER stay honest (a budget stop is not a 0G failure).
+        _set_state(target, "idle")
+        _set_state("Buddy", "idle")
+        return {"agentResponse": {
+            "text": ("The team has reached today's demo budget, a cap that keeps "
+                     "this public demo from overspending on 0G. Please try again "
+                     "tomorrow, or run it locally for unlimited use."),
+            "responseId": f"resp-{uuid.uuid4().hex[:10]}",
+            "actualAgent": "Buddy",
+        }}
     except (ChatError, RuntimeError) as e:
         # RuntimeError = missing 0G config (creds not yet funded/set in .env)
         _set_state(target, "idle")

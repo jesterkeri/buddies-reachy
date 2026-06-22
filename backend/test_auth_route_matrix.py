@@ -50,6 +50,15 @@ def test_demo_session_inert_unless_demo_mode() -> None:
         os.environ.pop("BUDDIES_DEMO", None)
 
 
+def test_public_origin_accepts_https(monkeypatch) -> None:
+    # #93 — the hosted demo's public origin is the HTTPS Vercel URL. load_config
+    # must accept https (it previously hard-rejected any non-http origin).
+    monkeypatch.setenv("BUDDIES_PUBLIC_ORIGIN", "https://buddies-demo.vercel.app")
+    cfg = auth.load_config()
+    assert cfg["public_origin"] == "https://buddies-demo.vercel.app"
+    assert cfg["public_origin_parsed"].scheme == "https"
+
+
 def test_route_auth_matrix() -> None:
     client = TestClient(api.core_app)
     assert client.get("/api/auth/bootstrap").status_code == 200

@@ -477,8 +477,11 @@ def load_config() -> dict:
         raise SystemExit("[auth] BUDDIES_BIND_HOST must be loopback for v1")
     public_origin = os.environ.get("BUDDIES_PUBLIC_ORIGIN", "http://localhost:5173").rstrip("/")
     parsed = urlparse(public_origin)
-    if parsed.scheme != "http" or not parsed.netloc:
-        raise SystemExit("[auth] BUDDIES_PUBLIC_ORIGIN must be an http origin in v1")
+    # #93 — accept https too: a hosted public demo's origin (the Vercel URL) is
+    # HTTPS. Local dev stays http. The loopback constraint above is about where
+    # the SERVER binds, which is unrelated to this external public origin.
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise SystemExit("[auth] BUDDIES_PUBLIC_ORIGIN must be an http(s) origin")
     secret = os.environ.get("BUDDIES_AUTH_SECRET", "")
     if len(secret.encode()) < 32:
         raise SystemExit("[auth] BUDDIES_AUTH_SECRET must be at least 32 bytes")
