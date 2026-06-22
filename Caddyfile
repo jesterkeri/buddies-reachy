@@ -3,33 +3,36 @@
 # Everything proxied is API — the frontend is on Vercel, NOT here. Vercel proxies
 # /api (and the config routes) to this container, so the browser sees one origin.
 #
-# Client IP: only Railway's edge + this Caddy sit in front of the backend. Note
-# (#93): behind Vercel's rewrite the real client IP may not survive anyway, so
-# the backend's per-IP limiter is best-effort and the global daily 0G cap is the
-# primary spend guard.
-
-# Global options block: auto_https is a GLOBAL directive (Railway terminates TLS
-# at its edge, so Caddy serves plaintext HTTP on $PORT). It MUST live here, not
-# inside the site block, or Caddy fails to load the config.
+# auto_https is a GLOBAL directive -> it MUST live in this first, unlabeled block
+# or Caddy fails to load the config.
 {
 	auto_https off
 }
 
+# NOTE: each proxy is wrapped in its OWN `handle @matcher` block. `handle` blocks
+# are mutually exclusive and evaluated in source order, so the catch-all 404
+# handle at the end can't shadow the proxies. (A bare `reverse_proxy @matcher`
+# alongside a catch-all `handle {}` does NOT route correctly — the local smoke
+# caught every path 404ing from Caddy instead of reaching the backend.)
 :{$PORT} {
 	# Core app (FastAPI :3000): REST API + Socket.IO transport.
 	@core path /api/* /socket.io/*
-	reverse_proxy @core 127.0.0.1:3000 {
-		header_up X-Forwarded-For {http.request.remote.host}
-		header_up X-Forwarded-Proto {http.request.scheme}
-		header_up X-Forwarded-Host {http.request.host}
+	handle @core {
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up X-Forwarded-Proto {http.request.scheme}
+			header_up X-Forwarded-Host {http.request.host}
+		}
 	}
 
 	# Config app (FastAPI :3001): session / tasks / config / onboarding / feed.
 	@config path /session-event /session /session/* /tasks /tasks/* /config /config/* /onboarding /autonomous-messages
-	reverse_proxy @config 127.0.0.1:3001 {
-		header_up X-Forwarded-For {http.request.remote.host}
-		header_up X-Forwarded-Proto {http.request.scheme}
-		header_up X-Forwarded-Host {http.request.host}
+	handle @config {
+		reverse_proxy 127.0.0.1:3001 {
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up X-Forwarded-Proto {http.request.scheme}
+			header_up X-Forwarded-Host {http.request.host}
+		}
 	}
 
 	# Anything else is not a known API route (no frontend served here).

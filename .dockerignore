@@ -1,0 +1,28 @@
+# Secrets — NEVER bake into the image (the Dockerfile COPY . /app would
+# otherwise include backend/.env). Env is injected at runtime via Railway.
+.env
+*.env
+**/.env
+
+# The frontend is deployed on Vercel, not in this backend container.
+frontend/
+
+# Local Python venv + caches (deps are installed fresh inside the image).
+.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.pytest-tmp-*/
+
+# Node deps — the sidecar's are installed inside the image (npm install).
+**/node_modules/
+
+# Git + local-only ledgers (gitignored; not needed in the image).
+.git/
+.gitignore
+DONE.md
+TASKS.md
+
+# OS cruft
+.DS_Store
+Thumbs.db
