@@ -19,6 +19,14 @@ import crypto from 'node:crypto';
 
 const HEALTH_TIMEOUT_MS = 500;
 
+// A just-claimed lock whose port isn't answering yet is NOT stale — server.mjs
+// claims the lock BEFORE it binds /health (app.listen), so there's a startup
+// window where the rightful owner is alive but ECONNREFUSED. Only take over a
+// "refused" lock once it's older than this grace window; within it, refuse, or
+// two sidecars could run against one STORAGE_ROOT and corrupt the CAS pointer
+// (Codex r2 MAJOR). Generous vs the real claim→listen gap (a few ms).
+const STARTUP_GRACE_MS = 10_000;
+
 export class SidecarLockError extends Error {
   constructor(message) {
     super(message);
@@ -128,12 +136,24 @@ export async function claimSidecarLock({ storageRoot, port, version }) {
             `manually if you are SURE no sidecar is running.`,
         );
       }
-      // health === 'refused': PID is alive but NOTHING is listening on the
-      // recorded port, so the sidecar that wrote this lock is gone. This is the
-      // container-redeploy case — the host recycles a low PID (e.g. pid 4) and
-      // the persistent volume kept the previous boot's lock, so process.kill
-      // reports "alive" for an unrelated process. No live sibling can corrupt
-      // the store, so the lock is stale: fall through to take it over.
+      // health === 'refused': PID alive but NOTHING is listening on the recorded
+      // port. Two sub-cases, split by lock age:
+      const ageMs = Date.now() - (Number(existing.start_ts) || 0);
+      if (!(ageMs > STARTUP_GRACE_MS)) {
+        // FRESH lock — the owner just claimed it and hasn't bound its port yet
+        // (claim-before-listen). Taking over now would put two sidecars on one
+        // root. Refuse. (`!(>)` so a missing/NaN start_ts -> huge age -> falls
+        // through to takeover, matching pre-grace behaviour for foreign locks.)
+        throw new SidecarLockError(
+          `Sidecar lock at ${p} was claimed ${ageMs}ms ago and its port is not ` +
+            `yet listening — the owner is likely still starting. Refusing to start.`,
+        );
+      }
+      // OLD lock + nothing listening: the sidecar that wrote it is gone (the
+      // container-redeploy case — the host recycles a low PID e.g. 4 and the
+      // persistent volume kept the previous boot's lock, so process.kill reports
+      // "alive" for an unrelated process). A real sidecar would have bound its
+      // port well within the grace window, so this lock is stale: fall through.
     }
 
     // PID dead, OR alive-but-nothing-listening: stale lock. Take over via atomic
@@ -147,8 +167,23 @@ export async function claimSidecarLock({ storageRoot, port, version }) {
   throw new SidecarLockError('Failed to claim sidecar lock after 2 attempts');
 }
 
-export function releaseSidecarLock(storageRoot) {
+export function releaseSidecarLock(storageRoot, nonce) {
+  const p = lockPath(storageRoot);
   try {
-    fs.unlinkSync(lockPath(storageRoot));
+    if (nonce !== undefined) {
+      // Nonce-aware release: only unlink if WE still own the lock. If our lock
+      // was taken over (a newer owner rewrote it with a different nonce), we
+      // must NOT delete theirs on our shutdown (Codex r2). A corrupt/unreadable
+      // lock is garbage — clear it.
+      let owner;
+      try {
+        owner = JSON.parse(fs.readFileSync(p, 'utf8'));
+      } catch {
+        fs.unlinkSync(p); // unreadable/corrupt — safe to clear
+        return;
+      }
+      if (owner && owner.nonce !== nonce) return; // someone else owns it now
+    }
+    fs.unlinkSync(p);
   } catch {}
 }

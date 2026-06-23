@@ -73,7 +73,9 @@ try {
 
 // Best-effort lock release on exit signals; the .lock file is reclaimable on
 // next start if the process dies before we get here.
-const cleanup = () => releaseSidecarLock(ROOT);
+// Pass our nonce so we only release a lock we still own (if a newer sidecar
+// took ours over, we must not delete theirs on shutdown).
+const cleanup = () => releaseSidecarLock(ROOT, lockMeta.nonce);
 process.on('exit', cleanup);
 process.on('SIGINT', () => {
   cleanup();
