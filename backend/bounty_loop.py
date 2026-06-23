@@ -32,6 +32,7 @@ import os
 import time
 from collections import deque
 
+import auth
 import channel
 import receipts
 import summarizer
@@ -115,7 +116,7 @@ def _mark_seen(state: _State, url: str) -> None:
         state.seen_set.discard(evicted)
 
 
-def _maybe_warn(state: _State) -> None:
+def _maybe_warn(entity_id: str, state: _State) -> None:
     if state.consecutive_failures < _FAIL_THRESHOLD:
         return
     now = time.monotonic()
@@ -124,17 +125,22 @@ def _maybe_warn(state: _State) -> None:
         return
     # Copy: no "paused" (the loop keeps retrying every interval), no em-dash.
     channel.publish(
-        "Bounty Hunter", "Team",
+        entity_id, "Bounty Hunter", "Team",
         f"Devpost watch could not refresh on the last "
         f"{state.consecutive_failures} checks.")
     state.last_warn_monotonic = now
 
 
 async def _tick(state: _State) -> None:
+    # Per-entity: the process-global loop serves the single OWNER (it is OFF in
+    # the multi-tenant demo). Target their slice; no owner -> nothing to do.
+    entity_id = auth.owner_entity()
+    if not entity_id:
+        return
     result = await asyncio.to_thread(bounties.fetch_devpost_result)
     if not result.get("ok"):
         state.consecutive_failures += 1
-        _maybe_warn(state)
+        _maybe_warn(entity_id, state)
         return
     state.consecutive_failures = 0
     state.last_warn_monotonic = None
@@ -147,14 +153,14 @@ async def _tick(state: _State) -> None:
     # A successful fetch IS background activity — light the badge even when
     # nothing is new (proof the loop is alive). No model: this made no 0G call.
     receipts.health_ping(
-        "Bounty Hunter", kind="bounty-scan", activity="devpost",
+        entity_id, "Bounty Hunter", kind="bounty-scan", activity="devpost",
         detail=f"{len(items)} open, {len(new_items)} new")
 
     if not state.primed:
         state.primed = True  # silent prime: seen-set seeded + ping, no announce
         return
     if new_items:
-        channel.publish("Bounty Hunter", "Team", _format_note(new_items))
+        channel.publish(entity_id, "Bounty Hunter", "Team", _format_note(new_items))
 
 
 async def _run(stop: asyncio.Event) -> None:

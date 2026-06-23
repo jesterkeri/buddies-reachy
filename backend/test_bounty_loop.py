@@ -20,19 +20,28 @@ import pytest
 import receipts
 import bounty_loop
 
+# The loop is process-global and serves the OWNER (per-entity). Mock the owner
+# so _tick resolves a stable entity; assert against that same entity.
+ENT = "ent-test"
+
 
 def _reset_receipts():
     with receipts._LOCK:
-        receipts.RECEIPTS.clear()
+        receipts._RECEIPTS.clear()
         receipts._LAST_BY_AGENT.clear()
+        receipts._LAST_TOUCH.clear()
 
 
 @pytest.fixture
 def notes(monkeypatch):
     captured: list[tuple] = []
+    # publish now takes entity_id first; drop it, keep the (frm, to, content)
+    # the assertions check.
     monkeypatch.setattr(
         bounty_loop.channel, "publish",
-        lambda frm, to, content, **k: captured.append((frm, to, content)))
+        lambda entity_id, frm, to, content, **k: captured.append((frm, to, content)))
+    # The loop targets the owner's entity; give it a stable one for the test.
+    monkeypatch.setattr(bounty_loop.auth, "owner_entity", lambda: ENT)
     _reset_receipts()
     return captured
 
@@ -60,7 +69,7 @@ def test_first_tick_primes_silently(notes, monkeypatch):
     state = bounty_loop._State()
     asyncio.run(bounty_loop._tick(state))
     # Badge lit (proof of life) but NO war-room note on the prime.
-    assert receipts.last_by_agent()["Bounty Hunter"]["activity"] == "devpost"
+    assert receipts.last_by_agent(ENT)["Bounty Hunter"]["activity"] == "devpost"
     assert notes == []
     assert state.primed is True
     assert "https://a" in state.seen_set and "https://b" in state.seen_set
@@ -88,14 +97,14 @@ def test_nothing_new_pings_without_note(notes, monkeypatch):
     _reset_receipts()
     asyncio.run(bounty_loop._tick(state))  # identical board
     assert notes == []
-    assert receipts.last_by_agent()["Bounty Hunter"]["activity"] == "devpost"
+    assert receipts.last_by_agent(ENT)["Bounty Hunter"]["activity"] == "devpost"
 
 
 def test_failed_fetch_never_lights_badge(notes, monkeypatch):
     state = bounty_loop._State()
     _set_fetch(monkeypatch, _fail())
     asyncio.run(bounty_loop._tick(state))
-    assert "Bounty Hunter" not in receipts.last_by_agent()  # broken feed != green
+    assert "Bounty Hunter" not in receipts.last_by_agent(ENT)  # broken feed != green
     assert state.consecutive_failures == 1
     assert notes == []  # below threshold
 

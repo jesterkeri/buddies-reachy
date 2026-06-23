@@ -26,13 +26,17 @@ import api
 import auth
 import receipts
 
+# The states endpoint is per-entity; the client authenticates as ENT, so the
+# receipts under test must be recorded for ENT to surface in /api/buddies/states.
+ENT = "alice"
+
 
 def _client() -> TestClient:
     client = TestClient(api.core_app)
     client.cookies.set(
         auth.AUTH_COOKIE_NAME,
         auth.mint_user_token(
-            "0x1111111111111111111111111111111111111111", "alice",
+            "0x1111111111111111111111111111111111111111", ENT,
             api._auth_cfg()),
     )
     return client
@@ -44,7 +48,7 @@ def _states(client) -> dict:
 
 
 def test_ok_receipt_surfaces_as_health(monkeypatch):
-    receipts.record("Hawk", "deepseek-v4-pro", "ok", 1234, "chat")
+    receipts.record(ENT, "Hawk", "deepseek-v4-pro", "ok", 1234, "chat")
     rows = _states(_client())
     health = rows["Hawk"]["health"]
     assert health["status"] == "ok"
@@ -54,7 +58,7 @@ def test_ok_receipt_surfaces_as_health(monkeypatch):
 
 
 def test_error_receipt_carries_reason(monkeypatch):
-    receipts.record("Radar", "fake-model", "error", 0, "chat",
+    receipts.record(ENT, "Radar", "fake-model", "error", 0, "chat",
                     reason="HTTP 404 — 404 page not found")
     rows = _states(_client())
     health = rows["Radar"]["health"]
@@ -63,14 +67,14 @@ def test_error_receipt_carries_reason(monkeypatch):
 
 
 def test_reason_is_truncated():
-    receipts.record("Chief", "m", "error", 0, "chat", reason="x" * 500)
-    last = receipts.last_by_agent()["Chief"]
+    receipts.record(ENT, "Chief", "m", "error", 0, "chat", reason="x" * 500)
+    last = receipts.last_by_agent(ENT)["Chief"]
     assert len(last["reason"]) == 120
 
 
 def test_last_call_wins(monkeypatch):
-    receipts.record("Buddy", "m1", "error", 0, "chat", reason="boom")
-    receipts.record("Buddy", "m2", "ok", 9, "chat")
+    receipts.record(ENT, "Buddy", "m1", "error", 0, "chat", reason="boom")
+    receipts.record(ENT, "Buddy", "m2", "ok", 9, "chat")
     rows = _states(_client())
     assert rows["Buddy"]["health"]["status"] == "ok"
     assert rows["Buddy"]["health"]["model"] == "m2"
@@ -80,11 +84,11 @@ def test_health_survives_ring_eviction():
     """The per-agent map is deliberately separate from the capped RECEIPTS
     ring: 200+ later calls by other agents must not erase an agent's last
     known health."""
-    receipts.record("Bounty Hunter", "m-bh", "ok", 5, "chat")
+    receipts.record(ENT, "Bounty Hunter", "m-bh", "ok", 5, "chat")
     for _ in range(receipts._MAX + 10):
-        receipts.record("Chief", "m-chief", "ok", 1, "trigger")
-    assert all(r["agent"] == "Chief" for r in receipts.recent(receipts._MAX))
-    last = receipts.last_by_agent()
+        receipts.record(ENT, "Chief", "m-chief", "ok", 1, "trigger")
+    assert all(r["agent"] == "Chief" for r in receipts.recent(ENT, receipts._MAX))
+    last = receipts.last_by_agent(ENT)
     assert last["Bounty Hunter"]["model"] == "m-bh"
 
 

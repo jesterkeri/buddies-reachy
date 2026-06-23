@@ -863,9 +863,9 @@ async def run_scan(user_id: str, scan_id: str, frozen_queries: list[dict],
                                     result.pop("audit_events", []))
             if result.get("new_critical", 0):
                 msg = channel.publish(
-                    "Hawk", "Team",
+                    user_id, "Hawk", "Team",
                     f"CRITICAL: {result['new_critical']} new OSV advisories require review in the ALERTS tab.")
-                await triggers.evaluate(msg, resolve_model)
+                await triggers.evaluate(user_id, msg, resolve_model)
         scan_status.update(scan_id, status=result["status"], summary=result, finished=True)
         # #109 Part A — Radar did real background work; light its #106 activity
         # badge WITHOUT touching the 0G LEDGER (a scan makes no inference call).
@@ -875,7 +875,7 @@ async def run_scan(user_id: str, scan_id: str, frozen_queries: list[dict],
         # leaf-lock is never taken while holding user_lock / _profile_lock.
         if result.get("status") == "completed":
             receipts.health_ping(
-                "Radar", kind="watch", activity="osv",
+                user_id, "Radar", kind="watch", activity="osv",
                 detail=f"{result.get('alerts_total', 0)} advisories, "
                        f"{result.get('new_critical', 0)} new critical")
         return result

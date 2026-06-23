@@ -93,7 +93,7 @@ def test_tracked_task_suffix_in_response_and_channel(monkeypatch):
     # Temporal request -> the honest tracked-not-scheduled caveat.
     assert "can't ping you at a set time" in text
 
-    published = [m for m in channel.recent(200)
+    published = [m for m in channel.recent("alice", 200)
                  if m.get("id") == resp["responseId"]]
     assert len(published) == 1, "exactly one channel copy under the rid"
     assert published[0]["to"] == "User"
@@ -134,7 +134,7 @@ def test_storage_failure_appends_scratch_that(monkeypatch):
     assert "scratch that" in resp["text"]
     assert "did NOT get tracked" in resp["text"]
     # The deferred channel copy matches the corrected text too.
-    published = [m for m in channel.recent(200)
+    published = [m for m in channel.recent("alice", 200)
                  if m.get("id") == resp["responseId"]]
     assert published and published[0]["content"] == resp["text"]
 
@@ -201,7 +201,7 @@ def test_duplicate_open_title_says_already_on_it(monkeypatch):
     assert "Already handled" not in resp["text"]
     assert "scratch that" not in resp["text"]
     # The deferred channel copy carries the same finalized text.
-    published = [m for m in channel.recent(200)
+    published = [m for m in channel.recent("alice", 200)
                  if m.get("id") == resp["responseId"]]
     assert published and published[0]["content"] == resp["text"]
 
@@ -296,7 +296,7 @@ def test_fetchless_fabrication_gets_corrected(monkeypatch):
     assert resp["routedTo"] == "Bounty Hunter"
     assert "no live Devpost data made it into this reply" in resp["text"]
     assert "UNVERIFIED" in resp["text"]
-    notes = [m for m in channel.recent(200)
+    notes = [m for m in channel.recent("alice", 200)
              if m.get("from") == "Bounty Hunter"
              and "No live fetch ran this turn" in (m.get("content") or "")]
     assert notes, "war-room fabrication note missing"
@@ -389,12 +389,12 @@ def test_classifier_routes_ambiguous_turn_to_specialist(monkeypatch):
         "did anything important change in the latest ethers release?")
     assert resp["routedTo"] == "Radar"
     assert resp["actualAgent"] == "Radar"
-    notes = [m for m in channel.recent(200)
+    notes = [m for m in channel.recent("alice", 200)
              if m.get("from") == "Chief"
              and "Radar's lane" in (m.get("content") or "")]
     assert notes, "Chief routing provenance missing from the war room"
     import receipts
-    triage_receipts = [r for r in receipts.recent(50)
+    triage_receipts = [r for r in receipts.recent("alice", 50)
                        if r.get("kind") == "triage"
                        and r.get("agent") == "Chief"]
     assert triage_receipts, "triage call missing from the receipts ledger"

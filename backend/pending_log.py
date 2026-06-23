@@ -145,41 +145,52 @@ def delete(session_id: str, entity_id: str) -> None:
         pass
 
 
-_CURRENT_SESSION: str | None = None
-_CURRENT_ENTITY: str | None = None
+# Per-entity active-session map (multi-tenant): entity_id -> its in-progress
+# session_id. Replaces the single process-global current session so concurrent
+# visitors' write-aheads (the channel mirror, chat turns, lifecycle markers)
+# can NEVER bleed into another entity's encrypted pending log — the cross-entity
+# bleed Codex flagged: channel.publish(A) used to mirror into whatever session
+# was globally "current" (possibly B's). Now every write-ahead resolves the
+# session via the EXPLICIT entity_id it is given.
+_CURRENT_SESSION_BY_ENTITY: dict[str, str] = {}
 
 
 def set_current(session_id: str | None, entity_id: str | None = None) -> None:
-    """Set the in-process active session + its owning entity. Called by
-    api.py on lifecycle 'start', cleared on 'end'. Hot paths
-    (channel.publish, send_message) read both via `append_current` so
-    they don't need to thread session_id/entity_id explicitly.
+    """Bind (or clear) `entity_id`'s in-progress session. Called by api.py on
+    lifecycle 'start' (bind) and 'end' (clear THAT entity via
+    set_current(None, entity_id)). A bare set_current(None) (both None) clears
+    ALL entities (legacy / full reset).
 
-    #58 commit B — entity_id is required for the encrypted append to
-    resolve the wallet-derived key. Backwards-compat: if entity_id is
-    None and session_id is None, both clear.
+    #58 commit B — entity_id is required for the encrypted append to resolve
+    the wallet-derived key; per-user it is also the isolation key.
     """
-    global _CURRENT_SESSION, _CURRENT_ENTITY
-    _CURRENT_SESSION = session_id or None
-    _CURRENT_ENTITY = entity_id or None
+    if entity_id:
+        if session_id:
+            _CURRENT_SESSION_BY_ENTITY[entity_id] = session_id
+        else:
+            _CURRENT_SESSION_BY_ENTITY.pop(entity_id, None)
+    elif session_id is None:
+        _CURRENT_SESSION_BY_ENTITY.clear()
 
 
-def current() -> str | None:
-    return _CURRENT_SESSION
+def current(entity_id: str) -> str | None:
+    """The in-progress session_id for `entity_id` (or None)."""
+    return _CURRENT_SESSION_BY_ENTITY.get(entity_id)
 
 
-def current_entity() -> str | None:
-    return _CURRENT_ENTITY
+def current_sessions() -> set[str]:
+    """Every in-progress session_id across all entities — the retry worker uses
+    this to avoid finalizing a session that is still live."""
+    return set(_CURRENT_SESSION_BY_ENTITY.values())
 
 
-def append_current(kind: str, payload: dict) -> None:
-    """Append to whichever session is currently active. No-op if none
-    or if the active session has no entity bound (which would mean
-    set_current was called legacy-style; the boot path catches that)."""
-    sid = _CURRENT_SESSION
-    eid = _CURRENT_ENTITY
-    if sid and eid:
-        append(sid, eid, kind, payload)
+def append_current(entity_id: str, kind: str, payload: dict) -> None:
+    """Append to `entity_id`'s in-progress session (no-op if it has none). The
+    entity is EXPLICIT (not a process-global), so a publish for entity A can
+    never land in entity B's pending log."""
+    sid = _CURRENT_SESSION_BY_ENTITY.get(entity_id)
+    if sid and entity_id:
+        append(sid, entity_id, kind, payload)
 
 
 def active_sessions() -> list[tuple[str, str]]:

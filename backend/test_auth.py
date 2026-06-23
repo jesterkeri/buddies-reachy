@@ -70,25 +70,27 @@ def test_concurrent_token_issue_matches_file() -> None:
 def test_channel_cursor_advances_over_team_messages() -> None:
     import channel
 
-    channel.clear()
-    channel.publish("Hawk", "Team", "internal")
-    _, next_since, _, _ = channel.feed_window(0)
+    ent = "ent-test"
+    channel.clear(ent)
+    channel.publish(ent, "Hawk", "Team", "internal")
+    _, next_since, _, _ = channel.feed_window(ent, 0)
     assert next_since > 0
 
 
 def test_channel_publish_is_atomic() -> None:
     import channel
 
-    channel.clear()
+    ent = "ent-test"
+    channel.clear(ent)
     threads = [
-        threading.Thread(target=lambda n=n: [channel.publish("Hawk", "Team", f"{n}:{i}") for i in range(30)])
+        threading.Thread(target=lambda n=n: [channel.publish(ent, "Hawk", "Team", f"{n}:{i}") for i in range(30)])
         for n in range(8)
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    rows = channel.recent(500)
+    rows = channel.recent(ent, 500)
     seqs = [row["seq"] for row in rows]
     assert len(rows) == 200
     assert seqs == sorted(set(seqs))

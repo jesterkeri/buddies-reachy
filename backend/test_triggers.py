@@ -83,12 +83,13 @@ def _run_evaluate(monkeypatch, frm: str, content: str) -> tuple[list, int]:
     # Track by seq, not list position — the feed caps at channel._MAX and
     # evicts from the front, so positional slicing breaks when earlier
     # tests in the suite have already filled it.
-    feed = channel.recent(200)
+    ent = "ent-test"
+    feed = channel.recent(ent, 200)
     before_seq = int(feed[-1]["seq"]) if feed else 0
     asyncio.run(triggers.evaluate(
-        {"id": "t-test", "from": frm, "to": "Team", "content": content},
+        ent, {"id": "t-test", "from": frm, "to": "Team", "content": content},
         lambda name: _CFG))
-    published = [m for m in channel.recent(200)
+    published = [m for m in channel.recent(ent, 200)
                  if int(m["seq"]) > before_seq]
     return published, len(calls)
 

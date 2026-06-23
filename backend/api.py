@@ -814,7 +814,7 @@ async def send_message(sid: str, req: Request):
         }}
 
     # P1.3 write-ahead: record the user's turn before any LLM work.
-    pending_log.append_current("chat_user", {"content": content, "session_id": sid})
+    pending_log.append_current(entity_id, "chat_user", {"content": content, "session_id": sid})
 
     # Triage: explicit @mention/name -> that agent answers AS itself; inferred or
     # untagged -> Buddy receptionist relays. The frontend's findTargetAgent uses
@@ -851,15 +851,15 @@ async def send_message(sid: str, req: Request):
             # of whatever engine actually ran it. (No receipt on the except
             # path: a config error costs nothing and a transport error's
             # spend is unknowable.)
-            receipts.record("Chief", classifier_cfg.model, "ok", c_latency,
-                            "triage")
+            receipts.record(entity_id, "Chief", classifier_cfg.model, "ok",
+                            c_latency, "triage")
             picked = triage.parse_fallback_choice(choice_text)
             if picked and picked != "Buddy":
                 target = picked
                 # War-room provenance — Chief IS the router; make the
                 # decision visible so routing reads as "Chief alerted the
                 # right agent", not silent magic.
-                channel.publish("Chief", "Team",
+                channel.publish(entity_id, "Chief", "Team",
                                 f"This one's {picked}'s lane — routing it over.")
                 # Still not explicit -> passthrough or relay depending on
                 # whether the specialist shares Buddy's model (#97): under
@@ -887,7 +887,7 @@ async def send_message(sid: str, req: Request):
             items = await loop.run_in_executor(None, bounties.fetch_devpost)
             if items:
                 bounty_live_injected = True
-                channel.publish("Bounty Hunter", "Team",
+                channel.publish(entity_id, "Bounty Hunter", "Team",
                                 f"Pulled {len(items)} live hackathons from "
                                 f"devpost.com — ranking now.")
                 augmented = (
@@ -1006,19 +1006,21 @@ async def send_message(sid: str, req: Request):
             if repo_context: surfaces.append("repo metadata")
             if repo_files: surfaces.append("pinned files")
             if repo_diff: surfaces.append("active diff")
-            channel.publish(target, "Team",
+            channel.publish(entity_id, target, "Team",
                             f"Reading {', '.join(surfaces)} to answer that.")
 
         # #101 — system_with_clock, not bare SYSTEM_PROMPTS: agents have no
         # clock of their own and greeted "Morning!" at 6:53 PM live.
         specialist_text, latency = await timed_chat(
             cfg, augmented, system=system_with_clock(target))
-        receipts.record(target, cfg.model, "ok", latency, "chat")
+        receipts.record(entity_id, target, cfg.model, "ok", latency, "chat")
         _set_state(target, "idle")
 
         # Fire cross-agent triggers on the specialist's output (e.g. Hawk CRITICAL
         # -> Chief), regardless of how the agent was invoked. War-room provenance.
+        # entity_id threads the visitor so the cascade publishes to THEIR feed.
         await triggers.evaluate(
+            entity_id,
             {"id": f"t-{uuid.uuid4().hex[:8]}", "from": target, "to": "Team",
              "content": specialist_text}, _model)
 
@@ -1050,12 +1052,12 @@ async def send_message(sid: str, req: Request):
             # frontend renders the bubble under that agent's name. Also drop a
             # war-room copy for provenance (to="Team" -> not duplicated in chat).
             reply = specialist_text
-            channel.publish(target, "Team", specialist_text, id=rid)
+            channel.publish(entity_id, target, "Team", specialist_text, id=rid)
             effective_from = target
         else:
             # Inferred routing — specialist's raw work goes war-room only and
             # Buddy relays to the chat (the only main-chat bubble).
-            channel.publish(target, "Team", specialist_text)
+            channel.publish(entity_id, target, "Team", specialist_text)
             buddy_cfg = _model("Buddy")
             same_model = (buddy_cfg.base_url == cfg.base_url
                           and buddy_cfg.model == cfg.model)
@@ -1075,7 +1077,7 @@ async def send_message(sid: str, req: Request):
                     buddy_cfg,
                     RELAY_TEMPLATE.format(agent=target, content=specialist_text),
                     system=system_with_clock("Buddy"), max_tokens=600)
-                receipts.record("Buddy", buddy_cfg.model, "ok", r_latency, "relay")
+                receipts.record(entity_id, "Buddy", buddy_cfg.model, "ok", r_latency, "relay")
                 _set_state("Buddy", "idle")
     except DemoBudgetError:
         # #93 (Codex r2 MINOR) — the daily 0G budget was crossed mid-turn (after
@@ -1097,7 +1099,7 @@ async def send_message(sid: str, req: Request):
         _set_state("Buddy", "idle")  # relay may have left Buddy 'working' (Codex MINOR)
         # #106 — reason rides into the receipt so the sidebar's red badge
         # can say WHY (tooltip), not just that it failed.
-        receipts.record(call_agent, getattr(_MODEL_CACHE.get(call_agent), "model", "?"),
+        receipts.record(entity_id, call_agent, getattr(_MODEL_CACHE.get(call_agent), "model", "?"),
                         "error", 0, call_kind, reason=str(e)[:120])
         # Codex r1 MINOR — attribute the error bubble to whoever actually
         # failed (call_agent: the specialist on a passthrough error, Buddy on
@@ -1125,7 +1127,7 @@ async def send_message(sid: str, req: Request):
             and _BH_LIVE_CLAIM.search(specialist_text)
             and _BH_LISTING_SHAPE.search(specialist_text)):
         channel.publish(
-            "Bounty Hunter", "Team",
+            entity_id, "Bounty Hunter", "Team",
             "(backend) No live fetch ran this turn — the reply above "
             "claimed live listings; flagged as unverified to the user.")
         # Codex #107 r1 MINOR — wording covers BOTH causes of a fetchless
@@ -1187,7 +1189,7 @@ async def send_message(sid: str, req: Request):
             # whole request to 412/409 over a side-effect would lose it.
             print(f"[chief-auto-trigger] task store locked/wrong-key: {exc}")
             channel.publish(
-                "Chief", "Team",
+                entity_id, "Chief", "Team",
                 f"Task store unavailable while tracking \"{title}\" "
                 f"({type(exc).__name__}).")
             if isinstance(exc, MemoryLocked):
@@ -1211,7 +1213,7 @@ async def send_message(sid: str, req: Request):
             # a war-room provenance note.
             print(f"[chief-auto-trigger] append_task failed: {exc}")
             channel.publish(
-                "Chief", "Team",
+                entity_id, "Chief", "Team",
                 f"Task store error while tracking \"{title}\": {str(exc)[:120]}")
             reply += (
                 f"\n\n— Actually, scratch that — I hit a snag saving \"{title}\" "
@@ -1228,7 +1230,7 @@ async def send_message(sid: str, req: Request):
             if result.get("duplicate_of"):
                 dup_title = result.get("duplicate_title") or title
                 channel.publish(
-                    "Chief", "Team",
+                    entity_id, "Chief", "Team",
                     f"Skipped a duplicate: \"{dup_title}\" is already open "
                     "on the board.")
                 reply += (
@@ -1252,7 +1254,7 @@ async def send_message(sid: str, req: Request):
             elif any(t.get("id") == task["id"]
                      for t in (result.get("tasks") or [])):
                 channel.publish(
-                    "Chief", "Team",
+                    entity_id, "Chief", "Team",
                     f"Tracked: \"{title}\" (assigned to {assignee}).")
                 # #98 — deterministic confirmation appended to the USER-FACING
                 # reply. The prompt block (TASK_BOARD_AWARENESS) reduces the
@@ -1278,7 +1280,7 @@ async def send_message(sid: str, req: Request):
                 reply += confirm
             else:
                 channel.publish(
-                    "Chief", "Team",
+                    entity_id, "Chief", "Team",
                     f"Couldn't track \"{title}\" — you have "
                     f"{task_store.MAX_TASKS_PER_ENTITY} tasks already. "
                     "Close one in the Tasks tab to make room.")
@@ -1313,7 +1315,7 @@ async def send_message(sid: str, req: Request):
     # on the exact text. The frontend dedupes this against the agentResponse
     # via the pre-registered `${rid}-send` id, so the chat still renders once.
     if defer_user_publish:
-        channel.publish("Buddy", "User", reply, id=rid)
+        channel.publish(entity_id, "Buddy", "User", reply, id=rid)
 
     # rid was generated up-front (see above) so channel + agentResponse share it.
     # `effective_from` is the agent the bubble should show in the user's chat
@@ -1321,7 +1323,7 @@ async def send_message(sid: str, req: Request):
     # for explicit @mentions and same-model inferred-routing passthrough (#97).
     session["messages"].append({"id": rid, "from": effective_from, "content": reply,
                                 "timestamp": _now()})
-    pending_log.append_current("chat_reply", {
+    pending_log.append_current(entity_id, "chat_reply", {
         "id": rid, "from": effective_from, "routed_to": target, "content": reply,
     })
     # routedTo lets the voice adapter play the specialist's signature pose
@@ -1349,7 +1351,10 @@ async def get_messages(req: Request, sid: str):
 
 
 @core_app.get("/api/buddies/states")
-async def get_states():
+async def get_states(req: Request):
+    # Per-user: scope to the REQUESTING entity so a visitor sees only their own
+    # agents' health (a fresh visitor sees DEFAULT badges until they interact).
+    _, entity_id, _ = _require_auth(req)
     # #106 — enrich each agent with last-call health from the receipts
     # ledger so the sidebar badge reflects REALITY: red when the agent's
     # last 0G call failed, green when it succeeded, neutral when the agent
@@ -1357,7 +1362,7 @@ async def get_states():
     # session" = since backend boot). Replaces frontend patch 2's
     # hardcoded all-available badge, which showed Hawk green while its
     # provider 404'd live.
-    last = receipts.last_by_agent()
+    last = receipts.last_by_agent(entity_id)
     out = []
     for item in AGENT_STATE.values():
         row = dict(item)
@@ -1375,8 +1380,10 @@ async def get_states():
 
 
 @core_app.get("/api/receipts")
-async def get_receipts():
-    return {"data": receipts.recent(50)}
+async def get_receipts(req: Request):
+    # Per-user: a visitor's 0G LEDGER shows only their own receipts.
+    _, entity_id, _ = _require_auth(req)
+    return {"data": receipts.recent(entity_id, 50)}
 
 
 @core_app.delete("/api/sessions/{session_id}")
@@ -1896,7 +1903,7 @@ async def memory_recall(req: Request, user_id: str = ""):
     sessions, failed = await loop.run_in_executor(
         None, lambda: summarizer.session_summaries(user_id))
     text = summarizer.recall_recap_text(sessions)
-    channel.publish("Chief", "User", text)
+    channel.publish(user_id, "Chief", "User", text)
     return {"recalled": len(sessions), "text": text,
             "sessions": sessions, "decrypt_failed": failed}
 
@@ -1920,11 +1927,12 @@ async def director_status():
 
 @core_app.get("/api/reachy/feed")
 async def reachy_feed(req: Request, since_seq: int = 0, feed_epoch: str = ""):
-    _require_auth_or_device(req, allowed_device_scopes={"feed:read"})
+    _, entity_id, _typ, _dev, _claims = _require_auth_or_device(
+        req, allowed_device_scopes={"feed:read"})
     reset = bool(feed_epoch and feed_epoch != _FEED_EPOCH)
     if reset:
         since_seq = 0
-    messages, next_since, oldest, gap = channel.feed_window(max(0, since_seq))
+    messages, next_since, oldest, gap = channel.feed_window(entity_id, max(0, since_seq))
     return {
         "messages": messages,
         "next_since_seq": next_since,
@@ -1968,8 +1976,11 @@ config_app.exception_handler(CryptoStorageError)(_crypto_storage_error_handler)
 
 
 @config_app.get("/autonomous-messages")
-async def autonomous_messages():
-    return channel.recent(100)
+async def autonomous_messages(req: Request):
+    # Per-user: the war-room feed the web frontend polls is scoped to the
+    # REQUESTING entity, so visitors never see each other's chatter.
+    _, entity_id, _ = _require_auth(req)
+    return channel.recent(entity_id, 100)
 
 
 @config_app.get("/tasks")
@@ -2129,7 +2140,7 @@ async def _run_task_resume(
         # default.
         text, latency = await timed_chat(
             cfg, prompt, system=system_with_clock(assignee))
-        receipts.record(assignee, cfg.model, "ok", latency, "task_resume")
+        receipts.record(entity_id, assignee, cfg.model, "ok", latency, "task_resume")
         decision_status, note = _parse_resume_status(text)
         work_entry = {
             "id": f"work-{uuid.uuid4().hex[:12]}",
@@ -2147,22 +2158,22 @@ async def _run_task_resume(
                 precondition_updated_at=snapshot_updated_at)
         except task_store.ResumePreconditionFailed as race:
             channel.publish(
-                assignee, "Team",
+                entity_id, assignee, "Team",
                 f"Resumed task: {title!r} — user moved it ({race.reason}); "
                 "work output discarded.")
             return
         channel.publish(
-            assignee, "Team",
+            entity_id, assignee, "Team",
             f"Resumed task: {title!r} — moved to {decision_status}.")
     except (ChatError, RuntimeError) as exc:
-        receipts.record(assignee, getattr(_MODEL_CACHE.get(assignee), "model", "?"),
+        receipts.record(entity_id, assignee, getattr(_MODEL_CACHE.get(assignee), "model", "?"),
                         "error", 0, "task_resume")
         channel.publish(
-            assignee, "Team",
+            entity_id, assignee, "Team",
             f"Task {title!r} resume failed: {exc}")
     except Exception as exc:  # pragma: no cover — defensive
         channel.publish(
-            assignee, "Team",
+            entity_id, assignee, "Team",
             f"Task {title!r} resume failed unexpectedly: {exc!s}")
 
 
@@ -2257,7 +2268,7 @@ async def session_event(req: Request):
             # reconstructable from started_at on the channel events anyway.
             try:
                 pending_log.append_current(
-                    "lifecycle",
+                    user_id, "lifecycle",
                     {"event": "start", "user_id": user_id,
                      "started_at": started_at})
             except (MemoryLocked, WrongKey):
@@ -2270,7 +2281,7 @@ async def session_event(req: Request):
         # templated path this is instant; in the memory path it's a read_window
         # (no LLM call) so still sub-second on any model.
         if summarizer.real_standup_enabled() and user_id:
-            channel.publish("Buddy", "User", "Memory sync started — catching up on our recent sessions...")
+            channel.publish(user_id, "Buddy", "User", "Memory sync started — catching up on our recent sessions...")
 
         # Stage 2: the standup itself. build_standup does the 7-day window read
         # (sidecar fetch + decrypt per session) when memory is enabled — run it
@@ -2281,12 +2292,12 @@ async def session_event(req: Request):
         reports, failed, mode = await loop.run_in_executor(
             None, lambda: summarizer.build_standup(user_id))
         for frm, to, text in reports:
-            channel.publish(frm, to, text)
+            channel.publish(user_id, frm, to, text)
 
         # Decrypt-failure notice (plan v4 §10): honest, non-alarming.
         if failed:
             channel.publish(
-                "Buddy", "User",
+                user_id, "Buddy", "User",
                 f"Heads up — {len(failed)} earlier session"
                 f"{'s' if len(failed) != 1 else ''} couldn't be read back this "
                 "time (skipped, nothing lost from the others).")
@@ -2330,9 +2341,10 @@ async def session_event(req: Request):
             if ACTIVE_SESSIONS[session_id].get("user_id") != authenticated_entity:
                 raise HTTPException(403, "session belongs to another identity")
             ACTIVE_SESSIONS[session_id]["ended_at"] = ended_at
-            pending_log.append_current("lifecycle", {"event": "end", "ended_at": ended_at})
+            pending_log.append_current(user_id, "lifecycle", {"event": "end", "ended_at": ended_at})
             print(f"[session] end sid={session_id[:12]}... ended_at={ended_at}")
-            pending_log.set_current(None)
+            # Clear ONLY this visitor's current session (per-entity), not all.
+            pending_log.set_current(None, user_id)
             # P1.6: summarize + persist in the background so a slow (GLM) call
             # never blocks the END response. Crash recovery (recover_orphans on
             # boot) re-finalizes anything this task fails to complete.
@@ -2389,7 +2401,9 @@ async def _pending_retry_worker() -> None:
         except Exception as e:
             print(f"[memory] retry scan failed: {e}")
             continue
-        current = pending_log.current()  # the live in-progress session, if any
+        # Per-entity: there can be MANY live sessions (one per active visitor);
+        # skip any of them, finalize only the genuinely-orphaned ones.
+        current = pending_log.current_sessions()  # set of live session_ids
         for o in orphans:
             sid, uid = o.get("session_id", ""), o.get("user_id", "")
             # Commit B Codex r2 MINOR — mirror the boot-loop guards.
@@ -2398,7 +2412,7 @@ async def _pending_retry_worker() -> None:
             # operator review and must NEVER be auto-finalized.
             if o.get("locked") or o.get("wrong_key"):
                 continue
-            if uid and sid != current and sid not in _FINALIZING:
+            if uid and sid not in current and sid not in _FINALIZING:
                 print(f"[memory] retrying pending finalize sid={sid[:12]}...")
                 asyncio.create_task(_finalize_in_background(
                     sid, uid, o.get("started_at"), o.get("ended_at")))

@@ -17,6 +17,7 @@ Beats are spaced so voice.py speaks each Buddy line before the next arrives.
 
 import asyncio
 
+import auth
 import channel
 import receipts
 from agents.prompts import SYSTEM_PROMPTS
@@ -56,9 +57,15 @@ async def run_demo(resolve_model) -> None:
     global _running
     if _running:
         return
+    # The director serves the single OWNER (it's owner-only — denied in the
+    # multi-tenant demo). Resolve their entity so every beat + the audit receipt
+    # land in their per-entity slice. No owner -> nothing to play.
+    entity_id = auth.owner_entity()
+    if not entity_id:
+        return
     _running = True
     try:
-        channel.clear()
+        channel.clear(entity_id)
 
         # 1) Try a REAL Hawk audit (real 0G call -> real receipt), but fail-fast:
         #    a reasoning model (GLM-5) takes 30-90s+ and would stall the scene, so
@@ -75,33 +82,33 @@ async def run_demo(resolve_model) -> None:
                 f"Audit this contract. Lead with the most severe issue and a CRITICAL tag "
                 f"if warranted:\n\n{SAMPLE_CONTRACT}",
                 system=SYSTEM_PROMPTS["Hawk"], timeout=PRECOMPUTE_TIMEOUT)
-            receipts.record("Hawk", cfg.model, "ok", lat, "chat")
+            receipts.record(entity_id, "Hawk", cfg.model, "ok", lat, "chat")
         except (ChatError, RuntimeError):
             pass  # fall back to the canned audit above so the demo still runs
 
         # 2) Play the scene. Buddy lines (to="User") are spoken by voice.py +
         #    pose-animated; Team lines populate the war-room only.
-        await _beat("Buddy", "User",
+        await _beat(entity_id,"Buddy", "User",
                     "Hey Joshua, the whole team's online. Chief's tracking your priorities, "
                     "Hawk just ran a security pass, and Bounty Hunter's got fresh gigs. "
                     "What are we working on?", gap=7)
-        await _beat("Chief", "Team",
+        await _beat(entity_id,"Chief", "Team",
                     "Priorities today: 1) Hawk's contract audit  2) the $5K Solana hackathon "
                     "Bounty Hunter flagged  3) Radar's SDK migration notes.", gap=3)
-        await _beat("Buddy", "User",
+        await _beat(entity_id,"Buddy", "User",
                     "Chief lined up three things: the audit, a five-K Solana hackathon, "
                     "and the SDK migration. Where do you want to start?", gap=8)
-        await _beat("Hawk", "Team", audit, gap=2)  # precomputed -> instant
-        await _beat("Buddy", "User",
+        await _beat(entity_id,"Hawk", "Team", audit, gap=2)  # precomputed -> instant
+        await _beat(entity_id,"Buddy", "User",
                     "Heads up, Hawk just flagged something critical in the vault contract: "
                     "a reentrancy bug in withdraw. Chief's bumping it to top priority and "
                     "putting Hawk and Radar on it.", gap=8)
-        await _beat("Buddy", "User",
+        await _beat(entity_id,"Buddy", "User",
                     "Want me to pull up Hawk's full breakdown, or keep moving?", gap=2)
     finally:
         _running = False
 
 
-async def _beat(frm: str, to: str, content: str, gap: float) -> None:
-    channel.publish(frm, to, content)
+async def _beat(entity_id: str, frm: str, to: str, content: str, gap: float) -> None:
+    channel.publish(entity_id, frm, to, content)
     await asyncio.sleep(gap)

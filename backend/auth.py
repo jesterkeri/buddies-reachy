@@ -606,6 +606,21 @@ def owner(conn: sqlite3.Connection) -> dict | None:
     return dict(row) if row else None
 
 
+def owner_entity() -> str | None:
+    """The enrolled owner's entity_id, or None. Per-user separation made the
+    channel/receipts stores per-entity, so the process-global background loops
+    (Radar watch, Bounty sweep, autonomous ambient, the demo director) must
+    publish/record into the OWNER's slice in a single-owner deployment. They are
+    OFF in the multi-tenant demo (BUDDIES_AUTONOMOUS unset / director denied), so
+    None there simply means 'skip the post' — there is no single tenant to target.
+    Best-effort: never raises (a loop must not crash on a registry hiccup)."""
+    try:
+        o = owner(get_conn())
+        return o.get("entity_id") if o else None
+    except Exception:
+        return None
+
+
 def sweep(conn: sqlite3.Connection) -> None:
     now_ms = int(time.time() * 1000)
     with write_transaction(conn):

@@ -36,8 +36,10 @@ from chat import timed_chat, ChatError
 _CRITICAL_RE = re.compile(r"(?m)^[\s>*#\d.\-_]*CRITICAL[*_]*\s*:", re.IGNORECASE)
 
 
-async def evaluate(msg: dict, resolve_model) -> None:
-    """Inspect a freshly-published message and fire any matching follow-ups.
+async def evaluate(entity_id: str, msg: dict, resolve_model) -> None:
+    """Inspect a freshly-published message and fire any matching follow-ups for
+    `entity_id` (the visitor whose turn produced the message), so the cascade's
+    receipt + war-room posts land in THAT visitor's isolated slice.
 
     `resolve_model(name)` returns that agent's ModelConfig. Failures are swallowed
     (a trigger must never break the originating turn)."""
@@ -52,13 +54,13 @@ async def evaluate(msg: dict, resolve_model) -> None:
             )
             text, latency = await timed_chat(cfg, prompt,
                                              system=system_with_clock("Chief"))
-            receipts.record("Chief", cfg.model, "ok", latency, "trigger")
+            receipts.record(entity_id, "Chief", cfg.model, "ok", latency, "trigger")
             # War-room keeps Chief's provenance (to="Team"), but the user-facing
             # announcement comes from Buddy so the chat stays user<->Buddy and
             # voice.py --listen-feed (which speaks only Buddy->User) voices it.
-            channel.publish("Chief", "Team", text)
+            channel.publish(entity_id, "Chief", "Team", text)
             channel.publish(
-                "Buddy", "User",
+                entity_id, "Buddy", "User",
                 f"Hawk just flagged a critical issue and Chief is reprioritizing. {text}")
         except (ChatError, RuntimeError):
             pass  # trigger is best-effort; never break the turn

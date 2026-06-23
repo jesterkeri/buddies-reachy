@@ -11,7 +11,7 @@ from _p23_test_helpers import install_storage
 
 
 def test_real_scan_publishes_count_only_critical(monkeypatch):
-    channel.clear()
+    channel.clear("alice")
     monkeypatch.setattr(watch_subscriptions, "read",
                         lambda uid: {"opted_in": True, "consented_private_deps": [],
                                      "last_consented_fingerprint": "fp"})
@@ -21,12 +21,12 @@ def test_real_scan_publishes_count_only_critical(monkeypatch):
         "status": "completed", "new_critical": 2, "audit_events": []})
     monkeypatch.setattr(watch_loop.alerts, "append_audit", lambda *args: None)
 
-    async def no_trigger(msg, resolver):
+    async def no_trigger(entity_id, msg, resolver):
         return None
 
     monkeypatch.setattr(watch_loop.triggers, "evaluate", no_trigger)
     asyncio.run(watch_loop.run_scan("alice", "s1", [], "fp", lambda name: None))
-    assert channel.recent()[-1]["content"] == (
+    assert channel.recent("alice")[-1]["content"] == (
         "CRITICAL: 2 new OSV advisories require review in the ALERTS tab.")
 
 

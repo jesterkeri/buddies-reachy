@@ -8,6 +8,7 @@ import asyncio
 import os
 import time
 
+import auth
 import channel
 
 _SESSION_START = time.time()
@@ -31,8 +32,12 @@ async def _ambient_loop(agent: str, items: list[str], interval: float,
         await asyncio.sleep(interval)
         if stop.is_set():
             break
-        channel.publish(agent, "Team", items[i % len(items)])
-        i += 1
+        # Per-entity: this process-global ambient loop serves the single OWNER
+        # (it is OFF in the multi-tenant demo). No owner -> skip this tick.
+        entity_id = auth.owner_entity()
+        if entity_id:
+            channel.publish(entity_id, agent, "Team", items[i % len(items)])
+            i += 1
 
 
 async def _buddy_loop(stop: asyncio.Event):
@@ -43,10 +48,12 @@ async def _buddy_loop(stop: asyncio.Event):
             break
         elapsed_min = (time.time() - _SESSION_START) / 60
         if not nudged and elapsed_min >= 90:
-            channel.publish(
-                "Buddy", "User",
-                "You've been at it 90 minutes straight. Grab water and a quick stretch; I'll hold the timer.")
-            nudged = True
+            entity_id = auth.owner_entity()
+            if entity_id:
+                channel.publish(
+                    entity_id, "Buddy", "User",
+                    "You've been at it 90 minutes straight. Grab water and a quick stretch; I'll hold the timer.")
+                nudged = True
 
 
 def enabled() -> bool:
