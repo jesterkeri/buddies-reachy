@@ -30,17 +30,29 @@ function lockPath(storageRoot) {
   return path.join(storageRoot, '.sidecar.lock');
 }
 
-async function verifySiblingHealth(existing) {
+// Probe the sidecar recorded in the lock. Returns a discriminated result so the
+// caller can tell "a real sibling is serving this root" (refuse) from "nothing
+// is listening on the recorded port" (the recorded sidecar is gone — stale lock):
+//   'match'     — /health returned our recorded nonce+root: a true sibling.
+//   'mismatch'  — something answered the port but not with our nonce: be
+//                 conservative and refuse (could be another sidecar/attacker).
+//   'refused'   — connection refused: NOTHING is listening, so no sidecar is
+//                 serving this root → the lock is stale, safe to take over.
+//   'unverified'— timeout / other transport error: ambiguous → refuse.
+async function probeSiblingHealth(existing) {
   const url = `http://127.0.0.1:${existing.port}/health`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
   try {
     const r = await fetch(url, { signal: controller.signal });
-    if (!r.ok) return false;
+    if (!r.ok) return 'mismatch';
     const body = await r.json();
-    return body.nonce === existing.nonce && body.root === existing.root;
-  } catch {
-    return false;
+    return (body.nonce === existing.nonce && body.root === existing.root)
+      ? 'match' : 'mismatch';
+  } catch (err) {
+    // Node's fetch wraps the socket error; the real code is on err.cause.
+    const code = err?.cause?.code || err?.code;
+    return code === 'ECONNREFUSED' ? 'refused' : 'unverified';
   } finally {
     clearTimeout(timer);
   }
@@ -98,24 +110,34 @@ export async function claimSidecarLock({ storageRoot, port, version }) {
     } catch {}
 
     if (alive) {
-      const matches = await verifySiblingHealth(existing);
-      if (matches) {
+      const health = await probeSiblingHealth(existing);
+      if (health === 'match') {
         throw new SidecarLockError(
           `Sidecar already running for STORAGE_ROOT=${storageRoot} ` +
             `(pid=${existing.pid}, port=${existing.port}). Refusing to start.`,
         );
       }
-      // PID alive but health mismatch — recycled PID belongs to an unrelated
-      // process. Refuse anyway; an attacker mustn't be able to force a lock
-      // drop by engineering a PID collision.
-      throw new SidecarLockError(
-        `Sidecar lock at ${p} references live pid=${existing.pid} but its ` +
-          `/health does not match. PID likely recycled; remove the lock ` +
-          `manually if you are SURE no sidecar is running.`,
-      );
+      if (health !== 'refused') {
+        // Something answered the recorded port with the wrong nonce, or we
+        // couldn't verify in time. A sidecar MAY be serving this root — refuse.
+        // (PID-recycle / attacker defense: a lock drop must never be forceable
+        // while a real responder is on the port.)
+        throw new SidecarLockError(
+          `Sidecar lock at ${p} references live pid=${existing.pid} but its ` +
+            `/health does not match. PID likely recycled; remove the lock ` +
+            `manually if you are SURE no sidecar is running.`,
+        );
+      }
+      // health === 'refused': PID is alive but NOTHING is listening on the
+      // recorded port, so the sidecar that wrote this lock is gone. This is the
+      // container-redeploy case — the host recycles a low PID (e.g. pid 4) and
+      // the persistent volume kept the previous boot's lock, so process.kill
+      // reports "alive" for an unrelated process. No live sibling can corrupt
+      // the store, so the lock is stale: fall through to take it over.
     }
 
-    // PID is dead. Stale lock; take over via atomic unlink + retry.
+    // PID dead, OR alive-but-nothing-listening: stale lock. Take over via atomic
+    // unlink + retry.
     try {
       fs.unlinkSync(p);
     } catch (err) {

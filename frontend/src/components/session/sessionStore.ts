@@ -76,6 +76,15 @@ type Listener = () => void;
 const listeners = new Set<Listener>();
 let state = loadState();
 
+// Monotonic session generation, bumped on every startSession(). The async
+// /session-event START response carries the server clock back; we only apply it
+// to serverStartTime if THIS is still the generation that issued the request.
+// Without it a stale late response from session A (started, ended, then a new
+// session B started before A's response landed) would overwrite B's anchor with
+// A's earlier clock — state.active alone can't tell A from B. Transient (not in
+// SessionState): a page reload has no in-flight request, so resetting to 0 is safe.
+let startGeneration = 0;
+
 function notify(): void {
   saveState(state);
   listeners.forEach((l) => l());
@@ -109,6 +118,9 @@ function notifyBackend(event: 'start' | 'end'): void {
     session_id = localStorage.getItem('buddies-active-session') || '';
     user_id = localStorage.getItem('buddies-entity-id') || '';
   } catch {}
+  // Tag this request to the current session generation so a stale late response
+  // can't re-anchor a newer session (see startGeneration doc).
+  const sentGeneration = startGeneration;
   apiFetch(`${CONFIG_SERVER}/session-event`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -124,9 +136,14 @@ function notifyBackend(event: 'start' | 'end'): void {
     .then((res) => (event === 'start' && res.ok ? res.json() : null))
     .then((body) => {
       // Anchor the feed filter to the server clock the standup was stamped with.
-      // Guard active session only (a late response from a session the user already
-      // ended must not re-anchor a fresh one).
-      if (body && typeof body.server_time === 'number' && state.active) {
+      // Apply ONLY if the session is still active AND this is still the same
+      // generation that issued the request — otherwise a stale response from an
+      // ended/superseded session would set a too-early anchor and bleed its old
+      // feed into the current one (Codex MAJOR).
+      if (
+        body && typeof body.server_time === 'number'
+        && state.active && sentGeneration === startGeneration
+      ) {
         state = { ...state, serverStartTime: body.server_time };
         notify();
       }
@@ -180,6 +197,8 @@ export function startSession(breakStyle?: string): void {
     totalBreaksTaken: 0,
     lastBreakAt: null,
   };
+  // Bump BEFORE firing the request so its response is tagged to THIS session.
+  startGeneration += 1;
   notify();
   fireLifecycle('start');
   notifyBackend('start');

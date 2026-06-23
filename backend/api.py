@@ -2178,7 +2178,11 @@ async def session_event(req: Request):
     # browser's start and gets filtered out — the standup silently never shows
     # (works on localhost only because there both clocks ARE the same machine).
     # Returning server_time lets the frontend filter server-clock vs server-clock.
-    # Captured first, so every channel.publish below is guaranteed >= server_now.
+    # Captured first, so every channel.publish below is >= server_now under a
+    # normal forward-moving wall clock (both use time.time(), not a monotonic
+    # source). A backward NTP step in the sub-50ms window between this capture and
+    # the templated standup publish could in theory violate it; that's vanishingly
+    # rare, isn't the hosted-demo skew bug, and self-corrects on the next session.
     server_now = int(time.time() * 1000)
 
     if event == "start":
