@@ -179,10 +179,14 @@ export function releaseSidecarLock(storageRoot, nonce) {
       try {
         owner = JSON.parse(fs.readFileSync(p, 'utf8'));
       } catch {
-        fs.unlinkSync(p); // unreadable/corrupt — safe to clear
+        // Can't parse → can't prove it's ours, so leave it. At release time an
+        // unparseable lock is most likely a NEWER owner's in-progress write (a
+        // torn read while they take ours over), not garbage — deleting it would
+        // strand them. A genuinely corrupt lock is handled at claim time (refuse
+        // + manual cleanup), not here. (Codex r3 MINOR.)
         return;
       }
-      if (owner && owner.nonce !== nonce) return; // someone else owns it now
+      if (owner && owner.nonce !== nonce) return; // a newer owner holds it — don't touch
     }
     fs.unlinkSync(p);
   } catch {}
