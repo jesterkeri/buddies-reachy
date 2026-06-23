@@ -490,9 +490,15 @@ async def demo_session(req: Request):
 async def auth_logout(req: Request):
     _, entity_id, claims = _require_auth(req)
     auth.revoke_token(auth.get_conn(), claims["jti"], int(claims["exp"]) * 1000)
-    # #58 — evict the cached memory key on explicit logout so the next
-    # session must re-derive via /api/encryption/derive.
-    wallet_key.clear(entity_id)
+    # #58 — evict the cached memory key on explicit logout so the next session
+    # must re-derive via /api/encryption/derive. EXCEPT the shared demo entity:
+    # its key is a STABLE shared placeholder seeded from BUDDIES_AUTH_SECRET, and
+    # clearing it would break encrypted storage (tasks/memory/standup) for every
+    # OTHER concurrent demo visitor — the sign-out/sign-in flow judges actually
+    # use (Codex CRITICAL; the login issue Joshua flagged). A demo logout just
+    # revokes THIS visitor's token + cookie; the shared key stays put.
+    if not (demo_limits.demo_mode() and entity_id == demo_limits.DEMO_ENTITY):
+        wallet_key.clear(entity_id)
     response = JSONResponse({"ok": True})
     response.delete_cookie(auth.AUTH_COOKIE_NAME, path="/")
     return response
@@ -1560,6 +1566,11 @@ async def tech_profile_get(req: Request, user_id: str = ""):
 
 @core_app.delete("/api/tech-profile")
 async def tech_profile_clear(req: Request, user_id: str = ""):
+    # Shared demo: every visitor is ent-demo, so _require_owner_entity would let
+    # ANY visitor wipe the seeded default profile (emptying Dev News/Alerts for
+    # later judges, and the clear_epoch bump even blocks the startup re-seed).
+    # Destructive on shared state -> denied in demo (Codex CRITICAL).
+    _deny_in_demo()
     deny = _check_same_origin(req)
     if deny:
         return JSONResponse(status_code=403, content={"error": deny})
@@ -1872,6 +1883,12 @@ async def memory_recall(req: Request, user_id: str = ""):
     """0G RECALL button — read the window and post Chief's recap to the channel
     (shows in chat when a session is live, and in the war-room). Returns the
     sessions so the Settings panel can render them inline too."""
+    # Shared demo: recall publishes to the process-global war-room feed, so a
+    # visitor could loop it to spam Chief "recap" messages into every other
+    # visitor's feed (evicting real content from the 200-msg ring). Denied in
+    # demo (my-sweep finding). The Settings panel still lists sessions via the
+    # non-publishing GET /api/memory/sessions.
+    _deny_in_demo()
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
     _require_owner_entity(req, user_id)
@@ -2002,6 +2019,18 @@ async def post_tasks(req: Request):
 async def resume_task(req: Request):
     body = await _json_body(req)
     _, entity_id, _ = _require_auth(req)
+    # #93 demo spend gate — resume_task reaches timed_chat (real 0G), so mirror
+    # send_message's cheap per-IP + soft budget pre-checks. Without these a
+    # visitor can loop /tasks/resume to burn the shared daily 0G budget faster
+    # than chat's throttle allows (Codex CRITICAL + my-sweep finding). The hard
+    # per-call cap in chat.async_chat_once still backstops the wallet.
+    if demo_limits.demo_mode():
+        if not demo_limits.check_ip(_client_ip(req)):
+            return JSONResponse(status_code=429, content={
+                "error": "rate limit reached — please slow down and try again in a minute"})
+        if demo_limits.over_budget():
+            return JSONResponse(status_code=429, content={
+                "error": "the team has reached today's demo budget — please try again tomorrow"})
     task_id = str((body or {}).get("taskId") or "").strip()
     if not task_id:
         return JSONResponse(status_code=400, content={"error": "taskId required"})
