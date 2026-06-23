@@ -311,6 +311,28 @@ def _seed_demo_key() -> None:
         now_ms=int(time.time() * 1000))
 
 
+def _seed_demo_tech_profile() -> None:
+    """#93 — give the shared demo a DEFAULT tech profile (Buddies' own real
+    stack) so dev-news + OSV alerts show relevant data with no connect step.
+    Idempotent + non-clobbering: seeds only when the demo repo isn't already in
+    the profile, so it runs once on a fresh volume and never overwrites a stack
+    a judge connected later. Requires the demo key to be cached first (the
+    profile is encrypted), so call AFTER _seed_demo_key(). Non-fatal on error —
+    the demo just falls back to the honest empty 'connect a repo' state."""
+    if not demo_limits.demo_mode():
+        return
+    try:
+        profile = tech_profile.read_profile(demo_limits.DEMO_ENTITY)
+        if profile and demo_limits.DEMO_SEED_REPO in (profile.get("repos_seen") or []):
+            return  # already seeded (or a judge connected a repo) — don't clobber
+        tech_profile.update_from_repo(
+            demo_limits.DEMO_ENTITY, demo_limits.BUDDIES_STACK_SNAPSHOT)
+        print(f"[demo] seeded default tech profile for {demo_limits.DEMO_ENTITY} "
+              f"from {demo_limits.DEMO_SEED_REPO}")
+    except Exception as e:  # pragma: no cover — seed is best-effort
+        print(f"[demo] tech-profile seed skipped: {e}")
+
+
 def _same_origin(req: Request) -> bool:
     return req.headers.get("origin") == _auth_cfg()["public_origin"]
 
@@ -2398,6 +2420,7 @@ async def _start_autonomous():
                 "[demo] BUDDIES_DEMO=1 requires a clean instance, but an enrolled "
                 "owner wallet exists. Deploy the demo on a fresh volume / STORAGE_ROOT.")
         _seed_demo_key()  # #93 — persistence parity without a wallet signature
+        _seed_demo_tech_profile()  # #93 — default dev-news/alerts from Buddies' stack
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))
     state = auth.ensure_enrollment(conn, cfg.get("owner_env"))
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))

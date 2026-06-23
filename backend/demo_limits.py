@@ -33,6 +33,43 @@ _MAX_IP_KEYS = 10000   # hard cap on tracked IP buckets (memory bound)
 DEMO_ENTITY = "ent-demo"
 DEMO_WALLET = "0x00000000000000000000000000000000deadbeef"
 
+# #93 — DEFAULT tech profile for the shared demo, so dev-news + OSV alerts show
+# REAL, relevant data out of the box (no connect-a-repo step). This is NOT
+# fabricated: it is Buddies' OWN stack, transcribed from the actual manifests
+# (frontend/package.json + backend/requirements.txt), attributed to the real
+# repo so it is honestly the stack of the app the judge is looking at. When a
+# judge connects their own repo, /api/tech-profile/update merges their stack on
+# top (the per-user separation work will later make that override cleanly).
+# Versions are the declared minimums from the manifests. Only allowlisted terms
+# (react/vite/fastapi/typescript/vercel/railway) actually reach HN/GitHub.
+DEMO_SEED_REPO = "jesterkeri/buddies-reachy"
+BUDDIES_STACK_SNAPSHOT = {
+    "repoFullName": DEMO_SEED_REPO,
+    "primaryLanguage": "TypeScript",
+    "deps": [
+        # npm — frontend/package.json
+        {"ecosystem": "npm", "name": "react", "version": "19.0.0"},
+        {"ecosystem": "npm", "name": "react-dom", "version": "19.0.0"},
+        {"ecosystem": "npm", "name": "vite", "version": "6.0.0"},
+        {"ecosystem": "npm", "name": "typescript", "version": "5.8.0"},
+        {"ecosystem": "npm", "name": "@tanstack/react-query", "version": "5.62.0"},
+        {"ecosystem": "npm", "name": "tailwindcss", "version": "4.0.0"},
+        {"ecosystem": "npm", "name": "pixi.js", "version": "8.17.1"},
+        {"ecosystem": "npm", "name": "viem", "version": "2.21.0"},
+        # pypi — backend/requirements.txt
+        {"ecosystem": "pypi", "name": "fastapi", "version": "0.115"},
+        {"ecosystem": "pypi", "name": "uvicorn", "version": "0.32"},
+        {"ecosystem": "pypi", "name": "pydantic", "version": "2.7"},
+        {"ecosystem": "pypi", "name": "cryptography", "version": "42.0"},
+        {"ecosystem": "pypi", "name": "httpx", "version": "0.27"},
+        {"ecosystem": "pypi", "name": "openai", "version": "1.55"},
+    ],
+    "services": [
+        {"name": "vercel", "detectedVia": "vercel.json"},
+        {"name": "railway", "detectedVia": "railway"},
+    ],
+}
+
 
 def demo_mode() -> bool:
     """#93 — public shared-demo mode: no-wallet /api/demo/session entry,
