@@ -18,6 +18,7 @@ import secrets
 import threading
 import uuid
 import time
+from collections import OrderedDict
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -110,10 +111,29 @@ _FINALIZING: set[str] = set()
 # here — he relays repo findings from Hawk/Radar rather than reading the repo
 # directly. Bounty Hunter + Buddy are off-role (prompt bloat, wrong answers).
 REPO_ACCESS_AGENTS = {"Radar", "Hawk"}
-AGENT_STATE: dict[str, dict] = {        # /api/buddies/states
-    name: {"agentName": name, "status": "idle", "lastUpdated": int(time.time() * 1000)}
-    for name in AGENT_NAMES
-}
+# /api/buddies/states — PER-ENTITY transient agent presence (idle/working +
+# currentTask). Per-user isolation: a visitor's agents flipping to "working"
+# during THEIR chat turn must never show on another visitor's sidebar/office
+# (Codex per-user r1 MAJOR). The DEFAULT for every entity is all-agents-idle;
+# only deviations are stored. LRU + high RAM backstop (NO user cap — an active
+# entity, move_to_end'd on every touch, is never the one evicted).
+_AGENT_STATE_BY_ENTITY: "OrderedDict[str, dict[str, dict]]" = OrderedDict()
+_AGENT_STATE_MAX_ENTITIES = 10000
+
+
+def _agent_state_default() -> dict[str, dict]:
+    return {name: {"agentName": name, "status": "idle", "lastUpdated": _now()}
+            for name in AGENT_NAMES}
+
+
+def _agent_states(entity_id: str) -> dict[str, dict]:
+    """`entity_id`'s agent-presence map (all agents default to idle). Read-only
+    view for get_states; does not create state for an untouched entity."""
+    st = _AGENT_STATE_BY_ENTITY.get(entity_id)
+    if st is None:
+        return _agent_state_default()
+    _AGENT_STATE_BY_ENTITY.move_to_end(entity_id)
+    return st
 
 # agentId == name slug, stable across boots
 def _agent_id(name: str) -> str:
@@ -383,9 +403,16 @@ def _now() -> int:
     return int(time.time() * 1000)
 
 
-def _set_state(name: str, status: str, task: str | None = None):
-    AGENT_STATE[name] = {"agentName": name, "status": status,
-                         "currentTask": task, "lastUpdated": _now()}
+def _set_state(entity_id: str, name: str, status: str, task: str | None = None):
+    st = _AGENT_STATE_BY_ENTITY.get(entity_id)
+    if st is None:
+        st = _agent_state_default()
+        _AGENT_STATE_BY_ENTITY[entity_id] = st
+    _AGENT_STATE_BY_ENTITY.move_to_end(entity_id)  # mark most-recently-active
+    while len(_AGENT_STATE_BY_ENTITY) > _AGENT_STATE_MAX_ENTITIES:
+        _AGENT_STATE_BY_ENTITY.popitem(last=False)  # RAM backstop; never the active one
+    st[name] = {"agentName": name, "status": status,
+                "currentTask": task, "lastUpdated": _now()}
 
 
 # ════════════════════════════ CORE APP (:3000) ════════════════════════════
@@ -871,7 +898,7 @@ async def send_message(sid: str, req: Request):
     call_agent, call_kind = target, "chat"
     try:
         cfg = _model(target)
-        _set_state(target, "working")
+        _set_state(entity_id, target, "working")
 
         # Real tool: if Bounty Hunter is asked about live opportunities, fetch
         # actual hackathons from Devpost and inject them as ground truth before
@@ -1014,7 +1041,7 @@ async def send_message(sid: str, req: Request):
         specialist_text, latency = await timed_chat(
             cfg, augmented, system=system_with_clock(target))
         receipts.record(entity_id, target, cfg.model, "ok", latency, "chat")
-        _set_state(target, "idle")
+        _set_state(entity_id, target, "idle")
 
         # Fire cross-agent triggers on the specialist's output (e.g. Hawk CRITICAL
         # -> Chief), regardless of how the agent was invoked. War-room provenance.
@@ -1072,20 +1099,20 @@ async def send_message(sid: str, req: Request):
                 effective_from = target
             else:
                 call_agent, call_kind = "Buddy", "relay"
-                _set_state("Buddy", "working")
+                _set_state(entity_id, "Buddy", "working")
                 reply, r_latency = await timed_chat(
                     buddy_cfg,
                     RELAY_TEMPLATE.format(agent=target, content=specialist_text),
                     system=system_with_clock("Buddy"), max_tokens=600)
                 receipts.record(entity_id, "Buddy", buddy_cfg.model, "ok", r_latency, "relay")
-                _set_state("Buddy", "idle")
+                _set_state(entity_id, "Buddy", "idle")
     except DemoBudgetError:
         # #93 (Codex r2 MINOR) — the daily 0G budget was crossed mid-turn (after
         # send_message's soft pre-check). Return the friendly budget reply and
         # record NO error receipt: no inference ran, so the #106 badge + the 0G
         # LEDGER stay honest (a budget stop is not a 0G failure).
-        _set_state(target, "idle")
-        _set_state("Buddy", "idle")
+        _set_state(entity_id, target, "idle")
+        _set_state(entity_id, "Buddy", "idle")
         return {"agentResponse": {
             "text": ("The team has reached today's demo budget, a cap that keeps "
                      "this public demo from overspending on 0G. Please try again "
@@ -1095,8 +1122,8 @@ async def send_message(sid: str, req: Request):
         }}
     except (ChatError, RuntimeError) as e:
         # RuntimeError = missing 0G config (creds not yet funded/set in .env)
-        _set_state(target, "idle")
-        _set_state("Buddy", "idle")  # relay may have left Buddy 'working' (Codex MINOR)
+        _set_state(entity_id, target, "idle")
+        _set_state(entity_id, "Buddy", "idle")  # relay may have left Buddy 'working' (Codex MINOR)
         # #106 — reason rides into the receipt so the sidebar's red badge
         # can say WHY (tooltip), not just that it failed.
         receipts.record(entity_id, call_agent, getattr(_MODEL_CACHE.get(call_agent), "model", "?"),
@@ -1364,7 +1391,7 @@ async def get_states(req: Request):
     # provider 404'd live.
     last = receipts.last_by_agent(entity_id)
     out = []
-    for item in AGENT_STATE.values():
+    for item in _agent_states(entity_id).values():
         row = dict(item)
         r = last.get(item["agentName"])
         # #109 r2-#5 — a health_ping entry (background activity) has NO `model`,
@@ -2267,8 +2294,10 @@ async def session_event(req: Request):
             # MemoryLocked the same way. The lifecycle marker is
             # reconstructable from started_at on the channel events anyway.
             try:
-                pending_log.append_current(
-                    user_id, "lifecycle",
+                # Explicit session_id (not the bound current) so a concurrent
+                # tab's START can't misroute this marker (Codex per-user r1 MINOR).
+                pending_log.append(
+                    session_id, user_id, "lifecycle",
                     {"event": "start", "user_id": user_id,
                      "started_at": started_at})
             except (MemoryLocked, WrongKey):
@@ -2341,10 +2370,12 @@ async def session_event(req: Request):
             if ACTIVE_SESSIONS[session_id].get("user_id") != authenticated_entity:
                 raise HTTPException(403, "session belongs to another identity")
             ACTIVE_SESSIONS[session_id]["ended_at"] = ended_at
-            pending_log.append_current(user_id, "lifecycle", {"event": "end", "ended_at": ended_at})
+            # Explicit session_id + clear-only-if-still-bound so a stale/reordered
+            # END (multi-tab same user) can't write into, or unbind, a NEWER
+            # session another tab started (Codex per-user r1 MINOR).
+            pending_log.append(session_id, user_id, "lifecycle", {"event": "end", "ended_at": ended_at})
             print(f"[session] end sid={session_id[:12]}... ended_at={ended_at}")
-            # Clear ONLY this visitor's current session (per-entity), not all.
-            pending_log.set_current(None, user_id)
+            pending_log.clear_current_if(session_id, user_id)
             # P1.6: summarize + persist in the background so a slow (GLM) call
             # never blocks the END response. Crash recovery (recover_orphans on
             # boot) re-finalizes anything this task fails to complete.

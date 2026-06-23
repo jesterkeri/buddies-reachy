@@ -184,6 +184,14 @@ def current_sessions() -> set[str]:
     return set(_CURRENT_SESSION_BY_ENTITY.values())
 
 
+def clear_current_if(session_id: str, entity_id: str) -> None:
+    """Clear `entity_id`'s bound session ONLY if it is still `session_id`. A
+    stale/reordered END (multi-tab same user) must not unbind a NEWER session
+    that another tab has since started (Codex per-user r1 MINOR)."""
+    if entity_id and _CURRENT_SESSION_BY_ENTITY.get(entity_id) == session_id:
+        _CURRENT_SESSION_BY_ENTITY.pop(entity_id, None)
+
+
 def append_current(entity_id: str, kind: str, payload: dict) -> None:
     """Append to `entity_id`'s in-progress session (no-op if it has none). The
     entity is EXPLICIT (not a process-global), so a publish for entity A can
