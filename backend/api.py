@@ -299,38 +299,37 @@ def _client_ip(req: Request) -> str:
     return req.client.host if req.client else "unknown"
 
 
-def _seed_demo_key() -> None:
-    """#93 — seed the shared-demo entity's encryption key into wallet_key so #58
-    encrypted storage (tasks/memory/tech-profile) works WITHOUT a wallet
-    signature. Idempotent; called at startup AND on each /api/demo/session mint
-    so it survives a logout that evicts the cache. Derived from BUDDIES_AUTH_SECRET
-    -> stable across restarts, so on-disk demo data still decrypts after a redeploy."""
+def _seed_demo_key(entity_id: str) -> None:
+    """#93 — seed a demo VISITOR's encryption key into wallet_key so #58 encrypted
+    storage (tasks/memory/tech-profile) works WITHOUT a wallet signature. Called
+    on each /api/demo/session mint for the freshly-minted per-visitor entity. The
+    key is derived from BUDDIES_AUTH_SECRET + entity_id -> stable across restarts
+    (on-disk per-visitor data still decrypts after a redeploy) AND unique per
+    visitor (per-user isolation)."""
     wallet_key.cache_key(
-        demo_limits.DEMO_ENTITY,
-        demo_limits.demo_memory_key(_auth_cfg()["secret"]),
+        entity_id,
+        demo_limits.demo_memory_key(_auth_cfg()["secret"], entity_id),
         now_ms=int(time.time() * 1000))
 
 
-def _seed_demo_tech_profile() -> None:
-    """#93 — give the shared demo a DEFAULT tech profile (Buddies' own real
-    stack) so dev-news + OSV alerts show relevant data with no connect step.
-    Idempotent + non-clobbering: seeds only when the demo repo isn't already in
-    the profile, so it runs once on a fresh volume and never overwrites a stack
-    a judge connected later. Requires the demo key to be cached first (the
-    profile is encrypted), so call AFTER _seed_demo_key(). Non-fatal on error —
-    the demo just falls back to the honest empty 'connect a repo' state."""
-    if not demo_limits.demo_mode():
-        return
+def _seed_demo_tech_profile(entity_id: str) -> None:
+    """#93 — give a demo VISITOR a DEFAULT tech profile (Buddies' own real stack)
+    so dev-news + OSV alerts show relevant data with no connect step. Seeded
+    per-visitor at /api/demo/session mint. Idempotent + non-clobbering: seeds
+    only when the demo repo isn't already in THIS entity's profile, so it never
+    overwrites a stack the visitor connected later. Requires the visitor's demo
+    key cached first (profile is encrypted), so call AFTER _seed_demo_key(entity).
+    Non-fatal — falls back to the honest empty 'connect a repo' state."""
     try:
-        profile = tech_profile.read_profile(demo_limits.DEMO_ENTITY)
+        profile = tech_profile.read_profile(entity_id)
         if profile and demo_limits.DEMO_SEED_REPO in (profile.get("repos_seen") or []):
-            return  # already seeded (or a judge connected a repo) — don't clobber
+            return  # already seeded (or this visitor connected a repo) — don't clobber
         tech_profile.update_from_repo(
-            demo_limits.DEMO_ENTITY, demo_limits.BUDDIES_STACK_SNAPSHOT)
-        print(f"[demo] seeded default tech profile for {demo_limits.DEMO_ENTITY} "
+            entity_id, demo_limits.BUDDIES_STACK_SNAPSHOT)
+        print(f"[demo] seeded default tech profile for {entity_id} "
               f"from {demo_limits.DEMO_SEED_REPO}")
     except Exception as e:  # pragma: no cover — seed is best-effort
-        print(f"[demo] tech-profile seed skipped: {e}")
+        print(f"[demo] tech-profile seed skipped for {entity_id}: {e}")
 
 
 def _same_origin(req: Request) -> bool:
@@ -462,18 +461,19 @@ async def auth_login(req: Request):
 
 @core_app.post("/api/demo/session")
 async def demo_session(req: Request):
-    # #93 shared-demo: a no-wallet entry that mints a session for the ONE shared
-    # demo entity (demo_limits.DEMO_ENTITY). 404 (inert) unless BUDDIES_DEMO=1,
-    # so a normal single-owner deployment never exposes it. The shared war-room /
-    # ledger is BY DESIGN here — there is exactly one tenant, so the multi-tenant
-    # audit holes do not apply. Spend caps are force-on in demo mode and the
-    # destructive routes are disabled (see _deny_in_demo).
+    # #93 per-user demo: a no-wallet entry that mints a session for a UNIQUE
+    # per-visitor entity (ent-demo-<rand>), so each visitor's state (tasks/memory/
+    # profile/feed/states) is fully ISOLATED — no shared-board clobbering, no user
+    # cap. 404 (inert) unless BUDDIES_DEMO=1, so a normal single-owner deployment
+    # never exposes it. The pool 0G wallet stays shared, so spend caps stay GLOBAL.
     if not demo_limits.demo_mode():
         raise HTTPException(404, "not found")
-    _seed_demo_key()  # ensure the demo encryption key is cached (survives logout)
+    entity_id = demo_limits.new_demo_entity()
+    _seed_demo_key(entity_id)          # cache THIS visitor's encryption key
+    _seed_demo_tech_profile(entity_id)  # default dev-news/alerts stack for them
     token = auth.mint_user_token(
-        demo_limits.DEMO_WALLET, demo_limits.DEMO_ENTITY, _auth_cfg())
-    response = JSONResponse({"entity_id": demo_limits.DEMO_ENTITY, "demo": True})
+        demo_limits.DEMO_WALLET, entity_id, _auth_cfg())
+    response = JSONResponse({"entity_id": entity_id, "demo": True})
     response.set_cookie(
         auth.AUTH_COOKIE_NAME,
         token,
@@ -497,7 +497,7 @@ async def auth_logout(req: Request):
     # OTHER concurrent demo visitor — the sign-out/sign-in flow judges actually
     # use (Codex CRITICAL; the login issue Joshua flagged). A demo logout just
     # revokes THIS visitor's token + cookie; the shared key stays put.
-    if not (demo_limits.demo_mode() and entity_id == demo_limits.DEMO_ENTITY):
+    if not (demo_limits.demo_mode() and demo_limits.is_demo_entity(entity_id)):
         wallet_key.clear(entity_id)
     response = JSONResponse({"ok": True})
     response.delete_cookie(auth.AUTH_COOKIE_NAME, path="/")
@@ -2448,8 +2448,9 @@ async def _start_autonomous():
             raise SystemExit(
                 "[demo] BUDDIES_DEMO=1 requires a clean instance, but an enrolled "
                 "owner wallet exists. Deploy the demo on a fresh volume / STORAGE_ROOT.")
-        _seed_demo_key()  # #93 — persistence parity without a wallet signature
-        _seed_demo_tech_profile()  # #93 — default dev-news/alerts from Buddies' stack
+        # Per-user demo: there is no single shared entity to seed at startup —
+        # each visitor's key + default tech-profile are seeded at their
+        # /api/demo/session mint (see demo_session).
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))
     state = auth.ensure_enrollment(conn, cfg.get("owner_env"))
     auth.assert_registry_integrity(conn, cfg.get("owner_env"))

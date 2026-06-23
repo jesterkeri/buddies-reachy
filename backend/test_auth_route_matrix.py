@@ -40,20 +40,23 @@ def test_demo_session_inert_unless_demo_mode() -> None:
     try:
         # Off by default -> handler 404s, no session minted.
         assert client.post("/api/demo/session", headers=origin).status_code == 404
-        # On -> mints a shared-demo session cookie for the fixed demo entity.
+        # On -> mints a session cookie for a UNIQUE per-visitor demo entity.
         os.environ["BUDDIES_DEMO"] = "1"
         resp = client.post("/api/demo/session", headers=origin)
         assert resp.status_code == 200
-        assert resp.json().get("entity_id") == demo_limits.DEMO_ENTITY
+        ent = resp.json().get("entity_id")
+        assert demo_limits.is_demo_entity(ent) and ent != demo_limits.DEMO_ENTITY
+        # two visitors get DISTINCT entities (per-user isolation)
+        resp2 = client.post("/api/demo/session", headers=origin)
+        assert resp2.json().get("entity_id") != ent
         assert auth.AUTH_COOKIE_NAME in resp.headers.get("set-cookie", "")
-        # #93 — the mint seeds the demo encryption key so #58 persistence works
-        # without a wallet signature (no unlock modal a no-wallet visitor can't satisfy).
+        # #93 — the mint seeds THIS visitor's encryption key so #58 persistence
+        # works without a wallet signature (no unlock modal a no-wallet visitor
+        # can't satisfy).
         import wallet_key
-        assert wallet_key.is_unlocked(demo_limits.DEMO_ENTITY)
+        assert wallet_key.is_unlocked(ent)
     finally:
         os.environ.pop("BUDDIES_DEMO", None)
-        import wallet_key
-        wallet_key.clear(demo_limits.DEMO_ENTITY)
 
 
 def test_public_origin_accepts_https(monkeypatch) -> None:

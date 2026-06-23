@@ -16,6 +16,7 @@ the real spend ceiling is the wallet's funded balance.
 
 import hashlib
 import os
+import secrets
 import threading
 import time
 
@@ -32,6 +33,26 @@ _MAX_IP_KEYS = 10000   # hard cap on tracked IP buckets (memory bound)
 # (all-lowercase to pass _validate_wallet without tripping the EIP-55 check).
 DEMO_ENTITY = "ent-demo"
 DEMO_WALLET = "0x00000000000000000000000000000000deadbeef"
+
+# Per-user separation: every demo visitor gets a UNIQUE entity (ent-demo-<rand>)
+# minted at /api/demo/session, so their state (tasks/memory/profile/feed/states)
+# is fully isolated — no shared-board clobbering, no user cap. `DEMO_ENTITY`
+# stays the prefix base; `is_demo_entity` recognises ALL demo entities (the bare
+# legacy "ent-demo" and the per-visitor "ent-demo-..."). The pool 0G wallet stays
+# shared, so spend caps stay GLOBAL — see check_and_count_daily.
+DEMO_ENTITY_PREFIX = "ent-demo"
+
+
+def new_demo_entity() -> str:
+    """Mint a fresh, unique per-visitor demo entity id."""
+    return f"{DEMO_ENTITY_PREFIX}-{secrets.token_hex(8)}"
+
+
+def is_demo_entity(entity_id: str) -> bool:
+    """True for any demo entity (bare legacy or per-visitor). Used wherever code
+    used to compare `entity_id == DEMO_ENTITY`."""
+    return bool(entity_id) and (
+        entity_id == DEMO_ENTITY or entity_id.startswith(DEMO_ENTITY_PREFIX + "-"))
 
 # #93 — DEFAULT tech profile for the shared demo, so DEV NEWS shows REAL,
 # relevant data out of the box (no connect-a-repo step). This is NOT fabricated:
@@ -91,14 +112,18 @@ def cookie_secure() -> bool:
     return os.environ.get("BUDDIES_COOKIE_SECURE", "0") == "1"
 
 
-def demo_memory_key(auth_secret: str) -> bytes:
-    """#93 — a fixed 32-byte encryption key for the shared demo entity, derived
-    from BUDDIES_AUTH_SECRET so it is STABLE across restarts (on-disk demo data
-    must still decrypt after a redeploy). Seeded into wallet_key so the demo can
-    use the #58 encrypted persistence (tasks/memory/tech-profile) WITHOUT a
-    wallet signature — which is what avoids the wallet-unlock modal a no-wallet
-    demo visitor cannot satisfy."""
-    return hashlib.sha256(b"buddies-demo-memory-key-v1:" + auth_secret.encode("utf-8")).digest()
+def demo_memory_key(auth_secret: str, entity_id: str) -> bytes:
+    """#93 — a 32-byte encryption key for a demo entity, derived from
+    BUDDIES_AUTH_SECRET + the entity id so it is (a) STABLE across restarts
+    (on-disk per-visitor data still decrypts after a redeploy) and (b) UNIQUE
+    PER VISITOR (one visitor's key can't read another's encrypted storage —
+    per-user isolation). Seeded into wallet_key so the demo can use the #58
+    encrypted persistence (tasks/memory/tech-profile) WITHOUT a wallet signature
+    — which is what avoids the wallet-unlock modal a no-wallet visitor can't
+    satisfy. v2 binds the entity; v1 (entity-less) demo data is intentionally
+    orphaned by the move to per-visitor entities."""
+    material = f"buddies-demo-memory-key-v2:{auth_secret}:{entity_id}"
+    return hashlib.sha256(material.encode("utf-8")).digest()
 
 
 def enabled() -> bool:

@@ -88,13 +88,27 @@ def test_demo_identity_constants_are_auth_valid():
     assert re.match(r"^[A-Za-z0-9._-]{1,128}$", demo_limits.DEMO_ENTITY)
 
 
-def test_demo_memory_key_stable_and_32_bytes():
-    k1 = demo_limits.demo_memory_key("secret-A-0123456789abcdef")
-    k2 = demo_limits.demo_memory_key("secret-A-0123456789abcdef")
-    k3 = demo_limits.demo_memory_key("secret-B-0123456789abcdef")
+def test_demo_memory_key_stable_unique_per_entity_and_32_bytes():
+    ent_a, ent_b = "ent-demo-aaaa", "ent-demo-bbbb"
+    k1 = demo_limits.demo_memory_key("secret-A-0123456789abcdef", ent_a)
+    k2 = demo_limits.demo_memory_key("secret-A-0123456789abcdef", ent_a)
+    k3 = demo_limits.demo_memory_key("secret-B-0123456789abcdef", ent_a)
+    k4 = demo_limits.demo_memory_key("secret-A-0123456789abcdef", ent_b)
     assert len(k1) == 32
-    assert k1 == k2          # stable per secret -> on-disk demo data decrypts across restarts
+    assert k1 == k2          # stable per (secret, entity) -> on-disk data decrypts across restarts
     assert k1 != k3          # differs per secret
+    assert k1 != k4          # differs per ENTITY -> per-visitor isolation
+
+
+def test_demo_entity_helpers():
+    e = demo_limits.new_demo_entity()
+    assert e.startswith("ent-demo-") and e != demo_limits.DEMO_ENTITY
+    assert demo_limits.new_demo_entity() != demo_limits.new_demo_entity()  # unique
+    assert re.match(r"^[A-Za-z0-9._-]{1,128}$", e)  # passes auth._VALID_ENTITY_RE
+    assert demo_limits.is_demo_entity(e)
+    assert demo_limits.is_demo_entity("ent-demo")           # bare legacy
+    assert not demo_limits.is_demo_entity("ent-realuser123")
+    assert not demo_limits.is_demo_entity("")
 
 
 def test_over_budget_pre_check_does_not_increment(monkeypatch):
