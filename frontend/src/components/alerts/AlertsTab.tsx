@@ -68,18 +68,18 @@ export default function AlertsTab() {
   ) : false;
 
   return (
-    <div className="h-full overflow-y-auto p-4 space-y-4 bg-[--color-slate]">
-      <div className="flex items-end justify-between border-b-4 border-[--color-ink] pb-3">
+    <div className="h-full overflow-y-auto p-4 space-y-4 bg-slate">
+      <div className="flex items-end justify-between border-b-4 border-ink pb-3">
         <div>
-          <h2 className="font-display text-2xl text-[--color-paper]">DEPENDENCY ALERTS</h2>
-          <p className="font-mono text-[11px] text-[--color-paper]/50">Real OSV scans against versions observed in connected repos.</p>
+          <h2 className="font-display text-2xl text-paper">DEPENDENCY ALERTS</h2>
+          <p className="font-mono text-[11px] text-paper/50">Real OSV scans against versions observed in connected repos.</p>
         </div>
-        <div className="font-mono text-[10px] text-[--color-paper]/60">{source}</div>
+        <div className="font-mono text-[10px] text-paper/60">{source}</div>
       </div>
 
-      {error && <div className="border-2 border-[--color-red] bg-[--color-ink] p-3 font-mono text-xs text-[--color-red]">{error}</div>}
-      {capacityDropped > 0 && <div className="border-2 border-[--color-yellow] p-3 font-mono text-xs text-[--color-yellow]">{capacityDropped} new alerts could not be stored because the alert envelope reached its byte cap.</div>}
-      {incompleteQueries > 0 && <div className="border-2 border-[--color-yellow] p-3 font-mono text-xs text-[--color-yellow]">{incompleteQueries} dependency queries were incomplete in the latest scan. Existing alerts were not resolved from those results.</div>}
+      {error && <div className="border-2 border-red bg-ink p-3 font-mono text-xs text-red">{error}</div>}
+      {capacityDropped > 0 && <div className="border-2 border-yellow p-3 font-mono text-xs text-yellow">{capacityDropped} new alerts could not be stored because the alert envelope reached its byte cap.</div>}
+      {incompleteQueries > 0 && <div className="border-2 border-yellow p-3 font-mono text-xs text-yellow">{incompleteQueries} dependency queries were incomplete in the latest scan. Existing alerts were not resolved from those results.</div>}
 
       {preview && <ConsentPreviewPanel preview={preview} privateDeps={privateDeps} busy={busy}
         onPrivateChange={(identity, checked) => setPrivateDeps((old) => {
@@ -98,13 +98,13 @@ export default function AlertsTab() {
             const result = await startAlertScan(preview!.preview_token);
             setStatus({ scan_id: result.scan_id, status: 'queued' });
           })}
-          className="px-3 py-2 border-2 border-[--color-ink] bg-[--color-teal] font-display text-xs disabled:opacity-40">
+          className="px-3 py-2 border-2 border-ink bg-teal font-display text-xs disabled:opacity-40">
           SCAN NOW
         </button>
-        <button onClick={() => setFilter('active')} className={`px-3 py-2 border-2 border-[--color-ink] font-mono text-xs ${filter === 'active' ? 'bg-[--color-yellow]' : 'bg-[--color-paper]'}`}>ACTIVE</button>
-        <button onClick={() => setFilter('history')} className={`px-3 py-2 border-2 border-[--color-ink] font-mono text-xs ${filter === 'history' ? 'bg-[--color-yellow]' : 'bg-[--color-paper]'}`}>HISTORY</button>
-        {status && <span className="font-mono text-[10px] text-[--color-paper]/60">scan: {status.status}</span>}
-        {consentDirty && <span className="font-mono text-[10px] text-[--color-yellow]">reconfirm changed private-package choices before scanning</span>}
+        <button onClick={() => setFilter('active')} className={`px-3 py-2 border-2 border-ink font-mono text-xs ${filter === 'active' ? 'bg-yellow' : 'bg-paper'}`}>ACTIVE</button>
+        <button onClick={() => setFilter('history')} className={`px-3 py-2 border-2 border-ink font-mono text-xs ${filter === 'history' ? 'bg-yellow' : 'bg-paper'}`}>HISTORY</button>
+        {status && <span className="font-mono text-[10px] text-paper/60">scan: {status.status}</span>}
+        {consentDirty && <span className="font-mono text-[10px] text-yellow">reconfirm changed private-package choices before scanning</span>}
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -113,7 +113,7 @@ export default function AlertsTab() {
           onDismiss={() => run(async () => { await dismissAlert(alert.id); await load(); })}
         />)}
       </div>
-      {alerts.length === 0 && <div className="border-2 border-[--color-paper]/20 p-6 text-center font-mono text-xs text-[--color-paper]/40">No {filter} alerts. Buddies never fabricates a clean scan.</div>}
+      {alerts.length === 0 && <div className="border-2 border-paper/20 p-6 text-center font-mono text-xs text-paper/40">No {filter} alerts. Buddies never fabricates a clean scan.</div>}
     </div>
   );
 }
