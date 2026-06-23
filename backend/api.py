@@ -299,9 +299,12 @@ def _require_owner_entity(req: Request, user_id: str) -> str:
 
 
 def _deny_in_demo() -> None:
-    """#93 — in the public shared demo, destructive/admin actions are off so a
-    visitor can't wipe the shared war-room, forget memory, or mint/revoke device
-    tokens. No-op in normal single-owner mode."""
+    """#93 — disables the actions that remain genuinely shared even after the
+    per-user separation: minting/listing/revoking device tokens (shared auth DB +
+    DEMO_WALLET-bound bearer credentials) and the legacy director scene (burns the
+    shared pool wallet's 0G). Per-visitor memory/profile/recall are NO LONGER
+    denied here — isolation scopes them to the caller's own ent-demo-<hex> entity.
+    No-op in normal single-owner mode."""
     if demo_limits.demo_mode():
         raise HTTPException(403, "this action is disabled in the public demo")
 
@@ -1423,7 +1426,10 @@ async def delete_session(req: Request, session_id: str, user_id: str = ""):
     the remote tombstone lands when `drain_pending_tombstones` next runs (boot +
     5-min timer, P1.5).
     """
-    _deny_in_demo()  # #93 — no forgetting the shared demo's memory
+    # Per-user isolation (#93 separation): every visitor has their own
+    # ent-demo-<hex> entity, so _require_owner_entity scopes this delete to the
+    # visitor's OWN session. Forgetting your own memory is a real per-visitor
+    # feature, not destruction of shared state -> no longer denied in demo.
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
     _require_owner_entity(req, user_id)
@@ -1600,11 +1606,12 @@ async def tech_profile_get(req: Request, user_id: str = ""):
 
 @core_app.delete("/api/tech-profile")
 async def tech_profile_clear(req: Request, user_id: str = ""):
-    # Shared demo: every visitor is ent-demo, so _require_owner_entity would let
-    # ANY visitor wipe the seeded default profile (emptying Dev News/Alerts for
-    # later judges, and the clear_epoch bump even blocks the startup re-seed).
-    # Destructive on shared state -> denied in demo (Codex CRITICAL).
-    _deny_in_demo()
+    # Per-user isolation (#93 separation): every visitor has their own
+    # ent-demo-<hex> entity with its OWN seeded default profile, so
+    # _require_owner_entity scopes this clear to the visitor's own profile (the
+    # old "every visitor is ent-demo" shared-state premise no longer holds). A
+    # visitor clearing their own profile only empties their own session's Dev
+    # News/Alerts -> a real per-visitor feature, no longer denied in demo.
     deny = _check_same_origin(req)
     if deny:
         return JSONResponse(status_code=403, content={"error": deny})
@@ -1917,12 +1924,10 @@ async def memory_recall(req: Request, user_id: str = ""):
     """0G RECALL button — read the window and post Chief's recap to the channel
     (shows in chat when a session is live, and in the war-room). Returns the
     sessions so the Settings panel can render them inline too."""
-    # Shared demo: recall publishes to the process-global war-room feed, so a
-    # visitor could loop it to spam Chief "recap" messages into every other
-    # visitor's feed (evicting real content from the 200-msg ring). Denied in
-    # demo (my-sweep finding). The Settings panel still lists sessions via the
-    # non-publishing GET /api/memory/sessions.
-    _deny_in_demo()
+    # Per-user isolation (#93 separation): channel.publish is now per-entity, so a
+    # visitor's recall posts only to their OWN war-room feed (no cross-visitor
+    # spam, no eviction of another visitor's content). recall_recap_text is
+    # deterministic -> no 0G spend. A real per-visitor feature, no longer denied.
     if not user_id:
         return JSONResponse(status_code=400, content={"error": "user_id required"})
     _require_owner_entity(req, user_id)
