@@ -33,15 +33,23 @@ _MAX_IP_KEYS = 10000   # hard cap on tracked IP buckets (memory bound)
 DEMO_ENTITY = "ent-demo"
 DEMO_WALLET = "0x00000000000000000000000000000000deadbeef"
 
-# #93 — DEFAULT tech profile for the shared demo, so dev-news + OSV alerts show
-# REAL, relevant data out of the box (no connect-a-repo step). This is NOT
-# fabricated: it is Buddies' OWN stack, transcribed from the actual manifests
-# (frontend/package.json + backend/requirements.txt), attributed to the real
-# repo so it is honestly the stack of the app the judge is looking at. When a
-# judge connects their own repo, /api/tech-profile/update merges their stack on
-# top (the per-user separation work will later make that override cleanly).
-# Versions are the declared minimums from the manifests. Only allowlisted terms
-# (react/vite/fastapi/typescript/vercel/railway) actually reach HN/GitHub.
+# #93 — DEFAULT tech profile for the shared demo, so DEV NEWS shows REAL,
+# relevant data out of the box (no connect-a-repo step). This is NOT fabricated:
+# it is Buddies' OWN stack, transcribed from the actual manifests
+# (frontend/package.json + backend/requirements.txt), attributed to the real repo
+# so it is honestly the stack of the app the judge is looking at. When a judge
+# connects their own repo, /api/tech-profile/update merges their stack on top
+# (the per-user separation work will later make that override cleanly).
+#
+# DEV NEWS uses this default (ranks on dep NAMES). OSV/dependency ALERTS are
+# security warnings about YOUR project, so they must NOT fire against Buddies'
+# stack — a judge would otherwise see vulnerabilities for a repo that isn't
+# theirs. That is enforced REPO-SCOPED in watch_subscriptions.profile_queries:
+# in demo mode it drops any dep whose ONLY source repo is DEMO_SEED_REPO. So the
+# seed powers dev news while the OSV scan ignores exactly the Buddies repo; a
+# judge who connects THEIR repo gets a real scan of their deps (even ones they
+# happen to share with Buddies — those carry their repo as a source too).
+# Versions are the real declared minimums from the manifests.
 DEMO_SEED_REPO = "jesterkeri/buddies-reachy"
 BUDDIES_STACK_SNAPSHOT = {
     "repoFullName": DEMO_SEED_REPO,

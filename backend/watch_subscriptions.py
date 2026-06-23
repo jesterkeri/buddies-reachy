@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 
 import crypto_helpers
+import demo_limits
 import dep_identity
 import memory
 import wallet_key
@@ -207,7 +208,17 @@ def likely_private(ecosystem: str, name: str) -> bool:
     return not any(name.lower().startswith(scope) for scope in _SAFE_PUBLIC_SCOPES)
 
 
-def profile_queries(profile: dict | None) -> list[dict]:
+def profile_queries(profile: dict | None,
+                     exclude_repos: set[str] | None = None) -> list[dict]:
+    # OSV/dependency alerts are about the USER's project. In the public demo the
+    # tech profile is SEEDED with Buddies' own stack (to power dev news), so we
+    # must NOT raise alerts for it — drop any dep whose ONLY source repo is the
+    # excluded (Buddies) repo. A judge's connected repo brings its own source, so
+    # a dep they share with Buddies still gets scanned. Default is demo-aware;
+    # callers/tests may pass an explicit set. (See demo_limits.BUDDIES_STACK_SNAPSHOT.)
+    if exclude_repos is None:
+        exclude_repos = ({demo_limits.DEMO_SEED_REPO}
+                         if demo_limits.demo_mode() else set())
     queries: list[dict] = []
     for entry in (profile or {}).get("deps", {}).values():
         ecosystem = str(entry.get("ecosystem") or "")
@@ -235,7 +246,15 @@ def profile_queries(profile: dict | None) -> list[dict]:
         if query["repo_full_name"] and query["repo_full_name"] not in row["repo_full_names"]:
             row["repo_full_names"].append(query["repo_full_name"])
         row.pop("repo_full_name", None)
-    return sorted(unique.values(), key=lambda q: (q["identity"], q["version"]))
+    rows = list(unique.values())
+    if exclude_repos:
+        # Drop a dep only when EVERY source repo is excluded (a dep also seen in
+        # a non-excluded repo is kept). The `repos` non-empty guard avoids
+        # excluding a repo-less query (defensive — seed/connect always set a repo).
+        rows = [q for q in rows
+                if not (q["repo_full_names"]
+                        and set(q["repo_full_names"]) <= exclude_repos)]
+    return sorted(rows, key=lambda q: (q["identity"], q["version"]))
 
 
 def identity_fingerprint(queries: list[dict]) -> str:
