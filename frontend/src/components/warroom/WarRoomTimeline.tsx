@@ -12,7 +12,11 @@ export default function WarRoomTimeline() {
   const scrollRef = useRef<HTMLDivElement>(null);
   
   const session = useSession();
-  const sessionStart = session.startTime || 0;
+  // Filter against the SERVER-clock anchor (skew-proof) when the START response
+  // has landed, else the browser clock. This view is a pure re-filter, so it
+  // self-heals the moment serverStartTime updates — the standup that the browser
+  // clock transiently clipped reappears on the next render. See sessionStore.
+  const sessionStart = session.serverStartTime ?? session.startTime ?? 0;
 
   // Reads from Dashboard's poller cache. staleTime: Infinity prevents remount refetches.
   // queryFn is kept as fallback if cache is cold on first mount (joins Dashboard's in-flight query).

@@ -18,7 +18,7 @@ import {
 } from './client';
 import { getUserEntityId, getAgentColor, type AgentInfo, type ChatMessage, type AgentState, type SecurityAlert } from '../types';
 import { buildRepoContext, buildPinnedFiles, buildDiff } from '../components/session/sessionProjectStore';
-import { registerSessionLifecycle, getSessionState } from '../components/session/sessionStore';
+import { registerSessionLifecycle, getFilterStart } from '../components/session/sessionStore';
 import { apiFetch } from './apiFetch';
 
 /** Shared query key for autonomous messages — one polling owner, multiple readers. */
@@ -558,16 +558,21 @@ export function useMessages(viewingSessionId?: string) {
         // Read from shared cache (owned by useAutonomousPoller in Dashboard)
         const autoMsgs: any[] = queryClient.getQueryData(AUTONOMOUS_MESSAGES_KEY) || [];
         // [buddies-reachy] Use the SAME session-start reference the war-room and
-        // poller use (sessionStore.startTime), not the separate chat-session
-        // startedAt. They were racing, so the session-start standup passed the
-        // war-room filter but not the chat's. Now they agree.
-        const sessionStart = getSessionState().startTime || 0;
+        // poller use, via getFilterStart() — the SERVER-clock anchor when the
+        // START response has landed, else the browser clock. Comparing the
+        // backend-stamped msg.timestamp against the browser clock dropped the
+        // standup on hosted deploys (clock skew); the server anchor fixes it.
+        const sessionStart = getFilterStart();
 
         for (const msg of autoMsgs) {
           const id = msg.id;
           if (!id || seenMessageIds.has(id)) continue;
-          // Skip messages from before this session started
-          if (msg.timestamp < sessionStart) { seenMessageIds.add(id); continue; }
+          // Skip messages from before this session started. Do NOT mark them
+          // seen: in the ~300ms before the server anchor lands we filter against
+          // the (skewed) browser clock, which can transiently clip the standup;
+          // leaving them unseen lets the next poll re-include them once
+          // getFilterStart() corrects to the server clock.
+          if (msg.timestamp < sessionStart) { continue; }
 
           // [buddies-reachy] to="Team" = war-room-only (specialist raw answers,
           // ambient agent activity). The WarRoomTimeline renders these from the
@@ -923,11 +928,15 @@ export function useAutonomousPoller() {
   // Push new messages to INTEL activity feed (runs only when data reference changes)
   useEffect(() => {
     if (!data) return;
-    const sessionStart = getSessionState().startTime || 0;
+    const sessionStart = getFilterStart();
     for (const msg of data) {
       if (!msg.id || seenActivityIds.has(msg.id)) continue;
-      seenActivityIds.add(msg.id);
+      // Age check BEFORE marking seen, and skip without trapping: the server
+      // anchor (getFilterStart) may still be the browser-clock fallback for the
+      // first ~300ms, which can transiently clip the standup. Marking seen here
+      // would lose it permanently; leaving it unseen lets a later tick re-push.
       if (msg.timestamp && msg.timestamp < sessionStart) continue;
+      seenActivityIds.add(msg.id);
 
       // Push initiating message
       const eventType = msg.to === 'User' ? 'message' as const : 'system' as const;

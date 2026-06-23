@@ -2169,6 +2169,18 @@ async def session_event(req: Request):
     started_at = body.get("started_at")
     ended_at = body.get("ended_at")
 
+    # Anchor the standup to THIS server's clock, captured BEFORE any publish.
+    # The frontend filters the war-room/chat feed with `msg.timestamp >= start`,
+    # but msg.timestamp is stamped by THIS process (channel.publish ->
+    # time.time()) while the browser's own session-start is its LOCAL Date.now().
+    # On a hosted deploy the two clocks differ by ~1s; if the server runs even
+    # slightly behind the browser, every standup message lands just before the
+    # browser's start and gets filtered out — the standup silently never shows
+    # (works on localhost only because there both clocks ARE the same machine).
+    # Returning server_time lets the frontend filter server-clock vs server-clock.
+    # Captured first, so every channel.publish below is guaranteed >= server_now.
+    server_now = int(time.time() * 1000)
+
     if event == "start":
         if session_id:
             ACTIVE_SESSIONS[session_id] = {
@@ -2275,7 +2287,9 @@ async def session_event(req: Request):
                 sess.get("started_at"), ended_at,
             ))
 
-    return {"ok": True}
+    # server_time lets the frontend anchor its feed filter to THIS process's
+    # clock (skew-proof standup visibility — see the server_now comment above).
+    return {"ok": True, "server_time": server_now}
 
 
 async def _finalize_in_background(session_id: str, user_id: str,

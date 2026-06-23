@@ -5,6 +5,17 @@ import { apiFetch } from '../../api/apiFetch';
 export interface SessionState {
   active: boolean;
   startTime: number | null;
+  // SERVER-clock session start (epoch ms), returned by /session-event START.
+  // The war-room/chat feed filters `msg.timestamp >= start`, but msg.timestamp
+  // is stamped by the BACKEND while startTime is the browser's local clock. On a
+  // hosted deploy the two differ by ~1s, so the standup (stamped just-before the
+  // browser start) gets filtered out — the bug where the standup shows on
+  // localhost but never on the live URL. Filter against THIS instead, so it's
+  // server-clock vs server-clock. null until the START response lands (the
+  // browser clock is the fallback in that ~300ms gap). NOT used for timers —
+  // getElapsedSeconds/getNextBreakIn keep using startTime (browser-local is
+  // correct for a countdown the user sees).
+  serverStartTime: number | null;
   endedAt: number | null;
   breakStyle: string;
   totalBreaksTaken: number;
@@ -46,6 +57,7 @@ function defaultState(): SessionState {
     // the roster). Auto-active suppressed that. canSend becomes true after START.
     active: false,
     startTime: null,
+    serverStartTime: null,
     endedAt: null,
     breakStyle: 'pomodoro',
     totalBreaksTaken: 0,
@@ -108,13 +120,35 @@ function notifyBackend(event: 'start' | 'end'): void {
       ended_at: event === 'end' ? state.endedAt ?? Date.now() : null,
       timestamp: Date.now(),
     }),
-  }).catch(() => {});
+  })
+    .then((res) => (event === 'start' && res.ok ? res.json() : null))
+    .then((body) => {
+      // Anchor the feed filter to the server clock the standup was stamped with.
+      // Guard active session only (a late response from a session the user already
+      // ended must not re-anchor a fresh one).
+      if (body && typeof body.server_time === 'number' && state.active) {
+        state = { ...state, serverStartTime: body.server_time };
+        notify();
+      }
+    })
+    .catch(() => {});
 }
 
 // ── Public API ──
 
 export function getSessionState(): SessionState {
   return state;
+}
+
+/**
+ * The session-start reference the war-room/chat feed should filter against.
+ * Prefer the SERVER clock (skew-proof — the standup is stamped by the backend);
+ * fall back to the browser clock for the brief gap before the START response
+ * lands, and to 0 when no session is active (show everything). See the
+ * serverStartTime field doc for why a single clock matters.
+ */
+export function getFilterStart(): number {
+  return state.serverStartTime ?? state.startTime ?? 0;
 }
 
 export function subscribe(listener: Listener): () => void {
@@ -138,6 +172,9 @@ export function startSession(breakStyle?: string): void {
     ...state,
     active: true,
     startTime: Date.now(),
+    // Reset the server anchor for the NEW session; notifyBackend('start') fills
+    // it from the START response. Browser startTime is the fallback meanwhile.
+    serverStartTime: null,
     endedAt: null,
     breakStyle: breakStyle || 'pomodoro',
     totalBreaksTaken: 0,
