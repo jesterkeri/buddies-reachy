@@ -24,6 +24,26 @@ import { apiFetch } from './apiFetch';
 /** Shared query key for autonomous messages — one polling owner, multiple readers. */
 export const AUTONOMOUS_MESSAGES_KEY = ['autonomous-messages'];
 
+export interface ReachyHealth {
+  ok: boolean;
+  mode: 'sim' | 'hardware';
+  sdk_installed: boolean;
+  daemon_cli: string;
+  adapter_loaded: boolean;
+  connected: boolean;
+  motion_tested: boolean;
+  error: string;
+}
+
+export async function getReachyHealth(mode: 'sim' | 'hardware', move = false): Promise<ReachyHealth> {
+  const qs = new URLSearchParams({ mode });
+  if (move) qs.set('move', '1');
+  const res = await apiFetch(`/api/reachy/health?${qs.toString()}`);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.detail || `Reachy health failed (${res.status})`);
+  return body as ReachyHealth;
+}
+
 export interface OutgoingMessagePayload {
   displayContent: string;
   agentContent?: string;

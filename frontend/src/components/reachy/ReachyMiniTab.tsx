@@ -1,0 +1,354 @@
+import { useMemo, useState } from 'react';
+import { getReachyHealth, type ReachyHealth } from '../../api/hooks';
+
+type Mode = 'sim' | 'hardware';
+
+const COMMANDS = {
+  install: '.\\.venv\\Scripts\\python -m pip install reachy-mini pyttsx3',
+  sim: 'reachy-mini-daemon --sim --no-media',
+  poses: '.\\.venv\\Scripts\\python reachy\\reachy_adapter.py',
+  voice: '.\\.venv\\Scripts\\python reachy\\voice.py',
+  feed: '.\\.venv\\Scripts\\python reachy\\voice.py --listen-feed',
+};
+
+function CopyButton({ value }: { value: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={copy}
+      className="px-2 py-1 border-2 border-ink text-[9px] font-display uppercase transition-all hover:translate-x-[1px] hover:translate-y-[1px]"
+      style={{ backgroundColor: copied ? '#22c55e' : '#F9D616', color: '#0A0A0A' }}
+      title="Copy command"
+    >
+      {copied ? 'COPIED' : 'COPY'}
+    </button>
+  );
+}
+
+function CommandRow({ label, command, note }: { label: string; command: string; note?: string }) {
+  return (
+    <div className="border-2 border-white/10 bg-black/25 p-3">
+      <div className="flex items-center justify-between gap-3 mb-2">
+        <span className="font-display text-xs text-white">{label}</span>
+        <CopyButton value={command} />
+      </div>
+      <code className="block text-[11px] font-mono text-[#F9D616] break-all">{command}</code>
+      {note && <p className="mt-2 text-[10px] font-mono text-white/45">{note}</p>}
+    </div>
+  );
+}
+
+function StatusPill({ label, tone }: { label: string; tone: 'ready' | 'pending' | 'manual' }) {
+  const colors = {
+    ready: '#22c55e',
+    pending: '#F9D616',
+    manual: '#2BB6B3',
+  };
+  return (
+    <span
+      className="inline-flex items-center px-2 py-1 border-2 border-ink text-[9px] font-mono font-bold uppercase"
+      style={{ backgroundColor: colors[tone], color: '#0A0A0A' }}
+    >
+      {label}
+    </span>
+  );
+}
+
+function HealthDot({ ok, label }: { ok: boolean; label: string }) {
+  return (
+    <div className="flex items-center justify-between gap-3 border-2 border-white/10 bg-black/20 px-3 py-2">
+      <span className="text-[10px] font-mono uppercase text-white/50">{label}</span>
+      <span
+        className="w-3 h-3 border-2 border-ink"
+        style={{ backgroundColor: ok ? '#22c55e' : '#E41937' }}
+      />
+    </div>
+  );
+}
+
+function ConnectionCard({
+  mode,
+  active,
+  health,
+  loading,
+  onCheck,
+  onMoveCheck,
+}: {
+  mode: Mode;
+  active: boolean;
+  health: ReachyHealth | null;
+  loading: boolean;
+  onCheck: () => void;
+  onMoveCheck: () => void;
+}) {
+  const title = mode === 'sim' ? 'SIM CONNECTION' : 'HARDWARE CONNECTION';
+  const subtitle = mode === 'sim'
+    ? 'daemon target: reachy-mini-daemon --sim --no-media'
+    : 'daemon target: physical Reachy Mini';
+  return (
+    <div
+      className="border-2 border-ink shadow-[3px_3px_0px_var(--color-ink)] overflow-hidden"
+      style={{ backgroundColor: active ? '#1a1d27' : '#232A38' }}
+    >
+      <div className="px-4 py-2 border-b-2 border-ink flex items-center justify-between" style={{ backgroundColor: '#0A0A0A' }}>
+        <div>
+          <span className="font-display text-sm" style={{ color: active ? '#F9D616' : '#F2F4F3' }}>{title}</span>
+          <p className="text-[9px] font-mono text-white/35">{subtitle}</p>
+        </div>
+        <span
+          className="px-2 py-1 border-2 border-ink text-[9px] font-mono font-bold uppercase"
+          style={{ backgroundColor: health?.ok ? '#22c55e' : '#E41937', color: '#0A0A0A' }}
+        >
+          {health?.ok ? 'READY' : 'NOT READY'}
+        </span>
+      </div>
+      <div className="p-3 space-y-3">
+        <div className="grid grid-cols-2 gap-2">
+          <HealthDot ok={!!health?.sdk_installed} label="SDK" />
+          <HealthDot ok={!!health?.daemon_cli} label="CLI" />
+          <HealthDot ok={!!health?.adapter_loaded} label="Adapter" />
+          <HealthDot ok={!!health?.connected} label="Body" />
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={onCheck}
+            disabled={loading}
+            className="flex-1 py-2 border-2 border-ink font-display text-xs uppercase disabled:opacity-50"
+            style={{ backgroundColor: '#2BB6B3', color: '#0A0A0A' }}
+          >
+            {loading ? 'CHECKING' : 'CHECK'}
+          </button>
+          <button
+            type="button"
+            onClick={onMoveCheck}
+            disabled={loading}
+            className="flex-1 py-2 border-2 border-ink font-display text-xs uppercase disabled:opacity-50"
+            style={{ backgroundColor: '#F9D616', color: '#0A0A0A' }}
+          >
+            MOVE TEST
+          </button>
+        </div>
+        <div className="min-h-14 border-2 border-white/10 bg-black/25 p-2">
+          <p className="text-[10px] font-mono text-white/55">
+            {health
+              ? health.error || (health.motion_tested ? 'Motion check completed.' : 'Connection check completed.')
+              : 'No health check run yet.'}
+          </p>
+          {health?.daemon_cli && (
+            <p className="mt-1 text-[9px] font-mono text-white/25 break-all">{health.daemon_cli}</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function ReachyMiniTab() {
+  const [mode, setMode] = useState<Mode>('sim');
+  const [simUrl, setSimUrl] = useState('http://localhost:6080');
+  const [health, setHealth] = useState<Record<Mode, ReachyHealth | null>>({ sim: null, hardware: null });
+  const [checking, setChecking] = useState<Mode | null>(null);
+  const canEmbed = useMemo(() => /^https?:\/\//i.test(simUrl.trim()), [simUrl]);
+
+  const runHealth = async (target: Mode, move = false) => {
+    setChecking(target);
+    try {
+      const next = await getReachyHealth(target, move);
+      setHealth((prev) => ({ ...prev, [target]: next }));
+    } catch (error) {
+      setHealth((prev) => ({
+        ...prev,
+        [target]: {
+          ok: false,
+          mode: target,
+          sdk_installed: false,
+          daemon_cli: '',
+          adapter_loaded: false,
+          connected: false,
+          motion_tested: false,
+          error: error instanceof Error ? error.message : 'Reachy health check failed',
+        },
+      }));
+    } finally {
+      setChecking(null);
+    }
+  };
+
+  return (
+    <div className="h-full overflow-y-auto p-5">
+      <div className="max-w-6xl mx-auto space-y-4">
+        <div className="border-4 border-ink shadow-[6px_6px_0px_var(--color-ink)] bg-[#F2F4F3]">
+          <div className="px-5 py-3 border-b-4 border-ink flex items-center justify-between gap-4" style={{ backgroundColor: '#0A0A0A' }}>
+            <div>
+              <h2 className="font-display text-2xl text-[#F9D616] tracking-wider">REACHY MINI</h2>
+              <p className="text-[11px] font-mono text-white/50">body + voice peripheral</p>
+            </div>
+            <div className="flex flex-wrap gap-2 justify-end">
+              <StatusPill label="adapter built" tone="ready" />
+              <StatusPill label="sim smoke pending" tone="pending" />
+              <StatusPill label="optional" tone="manual" />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-[1fr_360px] gap-4 p-4">
+            <section className="space-y-4">
+              <div className="grid grid-cols-2 border-2 border-ink">
+                {(['sim', 'hardware'] as Mode[]).map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => setMode(item)}
+                    className="py-2 font-display text-sm uppercase border-r-2 last:border-r-0 border-ink"
+                    style={{
+                      backgroundColor: mode === item ? '#F9D616' : '#232A38',
+                      color: mode === item ? '#0A0A0A' : '#F2F4F3',
+                    }}
+                  >
+                    {item === 'sim' ? 'SIMULATOR' : 'HARDWARE'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-3">
+                <ConnectionCard
+                  mode="sim"
+                  active={mode === 'sim'}
+                  health={health.sim}
+                  loading={checking === 'sim'}
+                  onCheck={() => runHealth('sim')}
+                  onMoveCheck={() => runHealth('sim', true)}
+                />
+                <ConnectionCard
+                  mode="hardware"
+                  active={mode === 'hardware'}
+                  health={health.hardware}
+                  loading={checking === 'hardware'}
+                  onCheck={() => runHealth('hardware')}
+                  onMoveCheck={() => runHealth('hardware', true)}
+                />
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-3">
+                <CommandRow
+                  label="Install"
+                  command={COMMANDS.install}
+                  note="Run once inside the repo venv. The Reachy SDK stays optional and is not required by the web app."
+                />
+                {mode === 'sim' ? (
+                  <CommandRow
+                    label="Start sim daemon"
+                    command={COMMANDS.sim}
+                    note="Keep this terminal open while testing movement."
+                  />
+                ) : (
+                  <CommandRow
+                    label="Connect body daemon"
+                    command="reachy-mini-daemon"
+                    note="Use the hardware daemon mode recommended by the SDK for the robot on your network/USB setup."
+                  />
+                )}
+                <CommandRow
+                  label="Pose cycle"
+                  command={COMMANDS.poses}
+                  note="Pass condition: adapter prints body connected and cycles each agent pose."
+                />
+                <CommandRow
+                  label="Voice loop"
+                  command={COMMANDS.voice}
+                  note="Requires BUDDIES_REACHY_DEVICE_TOKEN and a running backend."
+                />
+              </div>
+
+              <div className="border-2 border-ink bg-[#1a1d27] shadow-[3px_3px_0px_var(--color-ink)]">
+                <div className="px-4 py-2 border-b-2 border-ink flex items-center justify-between" style={{ backgroundColor: '#0A0A0A' }}>
+                  <span className="font-display text-sm text-[#2BB6B3]">SMOKE ORDER</span>
+                  <span className="text-[9px] font-mono text-white/40">local machine</span>
+                </div>
+                <ol className="grid md:grid-cols-4 gap-2 p-3">
+                  {[
+                    'Install SDK',
+                    mode === 'sim' ? 'Start simulator' : 'Start daemon',
+                    'Cycle poses',
+                    'Run voice loop',
+                  ].map((step, index) => (
+                    <li key={step} className="border-2 border-white/10 bg-black/25 p-3 min-h-20">
+                      <div className="font-display text-xl text-[#F9D616]">{index + 1}</div>
+                      <div className="text-[11px] font-mono text-white/75">{step}</div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </section>
+
+            <aside className="space-y-4">
+              <div className="border-2 border-ink bg-[#1a1d27] shadow-[3px_3px_0px_var(--color-ink)]">
+                <div className="px-4 py-2 border-b-2 border-ink" style={{ backgroundColor: '#0A0A0A' }}>
+                  <span className="font-display text-sm text-[#E41937]">DEVICE TOKEN</span>
+                </div>
+                <div className="p-3 space-y-3">
+                  <p className="text-[11px] font-mono text-white/55">
+                    The voice process authenticates with the backend using BUDDIES_REACHY_DEVICE_TOKEN.
+                  </p>
+                  <div className="border-2 border-white/10 bg-black/25 p-3">
+                    <code className="block text-[11px] font-mono text-[#F9D616] break-all">
+                      $env:BUDDIES_REACHY_DEVICE_TOKEN="..."
+                    </code>
+                  </div>
+                  <CommandRow
+                    label="Speak feed"
+                    command={COMMANDS.feed}
+                    note="Buddy proactive messages are read from /api/reachy/feed."
+                  />
+                </div>
+              </div>
+
+              <div className="border-2 border-ink bg-[#1a1d27] shadow-[3px_3px_0px_var(--color-ink)]">
+                <div className="px-4 py-2 border-b-2 border-ink flex items-center justify-between" style={{ backgroundColor: '#0A0A0A' }}>
+                  <span className="font-display text-sm text-[#F9D616]">SIM VIEW</span>
+                  <span className="text-[9px] font-mono text-white/40">optional bridge</span>
+                </div>
+                <div className="p-3 space-y-3">
+                  <input
+                    value={simUrl}
+                    onChange={(event) => setSimUrl(event.target.value)}
+                    className="w-full px-3 py-2 bg-black/30 border-2 border-white/15 text-white text-[11px] font-mono focus:outline-none focus:border-[#F9D616]"
+                    placeholder="http://localhost:6080"
+                  />
+                  <div className="aspect-video border-2 border-white/10 bg-black/30 overflow-hidden">
+                    {canEmbed ? (
+                      <iframe
+                        title="Reachy Mini simulator stream"
+                        src={simUrl}
+                        className="w-full h-full bg-black"
+                      />
+                    ) : (
+                      <div className="h-full flex items-center justify-center text-[11px] font-mono text-white/35">
+                        Waiting for a stream URL
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-[10px] font-mono text-white/45">
+                    The stock Python simulator opens as a native window. This frame is for a local noVNC/WebRTC/MJPEG bridge if we add one.
+                  </p>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

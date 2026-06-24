@@ -13,6 +13,7 @@ import DevInfoTab from '../devinfo/DevInfoTab';
 import WarRoomTimeline from '../warroom/WarRoomTimeline';
 import ReceiptTrail from '../receipts/ReceiptTrail';
 import AlertsTab from '../alerts/AlertsTab';
+import ReachyMiniTab from '../reachy/ReachyMiniTab';
 
 export default function Dashboard() {
   const [activeTab, setActiveTab] = useState<TabId>('chat');
@@ -53,6 +54,7 @@ export default function Dashboard() {
             {activeTab === 'receipts' && <ReceiptTrail />}
             {activeTab === 'devinfo' && <DevInfoTab />}
             {activeTab === 'alerts' && <AlertsTab />}
+            {activeTab === 'reachy' && <ReachyMiniTab />}
             {activeTab === 'settings' && <SettingsTab />}
           </div>
 

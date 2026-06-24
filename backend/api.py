@@ -11,14 +11,18 @@ agent's reply is returned directly and rendered as Buddy in the UI.
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import secrets
+import shutil
+import sys
 import threading
 import uuid
 import time
 from collections import OrderedDict
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -2000,6 +2004,66 @@ async def reachy_feed(req: Request, since_seq: int = 0, feed_epoch: str = ""):
         "feed_epoch": _FEED_EPOCH,
         "epoch_reset": reset,
     }
+
+
+def _reachy_health_check(mode: str, move: bool) -> dict:
+    sdk_spec = importlib.util.find_spec("reachy_mini")
+    daemon_path = shutil.which("reachy-mini-daemon")
+    result = {
+        "ok": False,
+        "mode": mode if mode in {"sim", "hardware"} else "sim",
+        "sdk_installed": bool(sdk_spec),
+        "daemon_cli": daemon_path or "",
+        "adapter_loaded": False,
+        "connected": False,
+        "motion_tested": False,
+        "error": "",
+    }
+    adapter_path = Path(__file__).resolve().parents[1] / "reachy" / "reachy_adapter.py"
+    try:
+        spec = importlib.util.spec_from_file_location("buddies_reachy_adapter", adapter_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("reachy adapter could not be loaded")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        result["adapter_loaded"] = True
+        with module.ReachyBody() as body:
+            result["connected"] = bool(body.available)
+            if body.available and move:
+                body.play_pose("Buddy", duration=0.25)
+                body.neutral(duration=0.25)
+                result["motion_tested"] = True
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    result["ok"] = bool(result["adapter_loaded"] and result["connected"])
+    if not result["error"] and not result["sdk_installed"]:
+        result["error"] = "reachy_mini SDK is not installed"
+    elif not result["error"] and not result["connected"]:
+        result["error"] = "Reachy Mini daemon or body is not reachable"
+    return result
+
+
+@core_app.get("/api/reachy/health")
+async def reachy_health(req: Request, mode: str = "sim", move: str = ""):
+    _require_auth(req)
+    should_move = move in {"1", "true", "yes"}
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_reachy_health_check, mode, should_move),
+            timeout=8,
+        )
+    except asyncio.TimeoutError:
+        return {
+            "ok": False,
+            "mode": mode if mode in {"sim", "hardware"} else "sim",
+            "sdk_installed": bool(importlib.util.find_spec("reachy_mini")),
+            "daemon_cli": shutil.which("reachy-mini-daemon") or "",
+            "adapter_loaded": False,
+            "connected": False,
+            "motion_tested": False,
+            "error": "Reachy Mini health check timed out",
+        }
 
 
 @core_app.post("/api/reachy/speak")

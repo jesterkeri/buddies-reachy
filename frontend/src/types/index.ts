@@ -79,7 +79,7 @@ export interface SecurityAlert {
   };
 }
 
-export type TabId = 'chat' | 'office' | 'tasks' | 'activity' | 'session' | 'connect' | 'receipts' | 'settings' | 'devinfo' | 'alerts';
+export type TabId = 'chat' | 'office' | 'tasks' | 'activity' | 'session' | 'connect' | 'receipts' | 'settings' | 'devinfo' | 'alerts' | 'reachy';
 
 export function getAgentColor(name: string): string {
   return AGENT_COLORS[name] || '#64748b';

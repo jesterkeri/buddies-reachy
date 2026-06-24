@@ -16,6 +16,7 @@ const tabs: { id: TabId; label: string; enabled: boolean }[] = [
   { id: 'activity', label: 'INTEL', enabled: true },
   { id: 'devinfo', label: 'DEV INFO', enabled: true },
   { id: 'alerts', label: 'ALERTS', enabled: true },
+  { id: 'reachy', label: 'REACHY', enabled: true },
   { id: 'receipts', label: '0G LEDGER', enabled: true },
   { id: 'settings', label: 'SETTINGS', enabled: true },
   // DEV INFO (P2.2) shows the user's tech profile (P2.4), agent capability
@@ -67,13 +68,13 @@ export default function TopNav({ activeTab, onTabChange }: TopNavProps) {
       </h1>
       <span className="text-[--color-red] font-display text-sm">// COMMAND CENTER</span>
 
-      <nav className="flex items-center gap-2 ml-6">
+      <nav className="flex items-center gap-2 ml-6 min-w-0 overflow-x-auto">
         {tabs.map((tab) => (
           <button
             key={tab.id}
             onClick={() => tab.enabled && onTabChange(tab.id)}
             disabled={!tab.enabled}
-            className="px-3 py-1 font-display text-sm tracking-wider border-2 transition-all"
+            className="shrink-0 px-3 py-1 font-display text-sm tracking-wider border-2 transition-all"
             style={
               activeTab === tab.id
                 ? { backgroundColor: '#F9D616', color: '#0A0A0A', borderColor: '#0A0A0A', boxShadow: '3px 3px 0px #F2F4F3' }
