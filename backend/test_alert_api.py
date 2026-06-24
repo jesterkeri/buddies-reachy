@@ -51,6 +51,35 @@ def _authed_client():
     return client
 
 
+def test_scan_status_foreign_entity_gets_404():
+    # Per-user isolation: a scan started by alice must NOT be readable by bob, even
+    # with a valid (unguessable) scan id that leaked. Owner still reads it fine.
+    # Codex final-review MAJOR.
+    scan_status.clear_for_tests()
+    scan_status.create("scan-alice-secret", "alice")
+    scan_status.update("scan-alice-secret", status="completed", finished=True)
+
+    bob = TestClient(api.core_app)
+    bob.cookies.set(
+        auth.AUTH_COOKIE_NAME,
+        auth.mint_user_token(
+            "0x2222222222222222222222222222222222222222", "bob", api._auth_cfg()
+        ),
+    )
+    foreign = bob.get(
+        "/api/alerts/scan/scan-alice-secret",
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert foreign.status_code == 404
+
+    owner = _authed_client().get(
+        "/api/alerts/scan/scan-alice-secret",
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert owner.status_code == 200
+    assert owner.json()["status"] == "completed"
+
+
 def test_manual_registry_scan_returns_202_then_status(monkeypatch):
     scan_status.clear_for_tests()
 

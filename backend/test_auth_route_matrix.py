@@ -34,22 +34,30 @@ def test_only_auth_bootstrap_nonce_login_are_public() -> None:
 
 def test_demo_session_inert_unless_demo_mode() -> None:
     import demo_limits
-    client = TestClient(api.core_app)
     origin = {"Origin": "http://localhost:5173"}  # public-path POST needs same-origin
     os.environ.pop("BUDDIES_DEMO", None)
     try:
         # Off by default -> handler 404s, no session minted.
-        assert client.post("/api/demo/session", headers=origin).status_code == 404
+        assert TestClient(api.core_app).post(
+            "/api/demo/session", headers=origin).status_code == 404
         # On -> mints a session cookie for a UNIQUE per-visitor demo entity.
         os.environ["BUDDIES_DEMO"] = "1"
-        resp = client.post("/api/demo/session", headers=origin)
+        visitor_a = TestClient(api.core_app)
+        resp = visitor_a.post("/api/demo/session", headers=origin)
         assert resp.status_code == 200
         ent = resp.json().get("entity_id")
         assert demo_limits.is_demo_entity(ent) and ent != demo_limits.DEMO_ENTITY
-        # two visitors get DISTINCT entities (per-user isolation)
-        resp2 = client.post("/api/demo/session", headers=origin)
-        assert resp2.json().get("entity_id") != ent
         assert auth.AUTH_COOKIE_NAME in resp.headers.get("set-cookie", "")
+        # A SEPARATE visitor (its OWN cookie jar) gets a DISTINCT entity — the
+        # per-user isolation guarantee. Modeled as two TestClients, not one reused
+        # client, because two real visitors are two browsers with separate cookies.
+        visitor_b = TestClient(api.core_app)
+        resp_b = visitor_b.post("/api/demo/session", headers=origin)
+        assert resp_b.json().get("entity_id") != ent
+        # The SAME visitor RELOADING (carries their demo cookie) REUSES their
+        # entity instead of abandoning their tasks/memory/profile (Codex MINOR).
+        resp_reload = visitor_a.post("/api/demo/session", headers=origin)
+        assert resp_reload.json().get("entity_id") == ent
         # #93 — the mint seeds THIS visitor's encryption key so #58 persistence
         # works without a wallet signature (no unlock modal a no-wallet visitor
         # can't satisfy).

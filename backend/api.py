@@ -498,6 +498,27 @@ async def demo_session(req: Request):
     # never exposes it. The pool 0G wallet stays shared, so spend caps stay GLOBAL.
     if not demo_limits.demo_mode():
         raise HTTPException(404, "not found")
+    # Reuse an existing valid demo session so a page RELOAD keeps the visitor on
+    # their own entity (and their tasks/memory/profile/feed) instead of abandoning
+    # it for a fresh ent-demo-<hex>. Per-user separation made every mint a new
+    # entity, so without this a reload silently resets the visitor (Codex MINOR).
+    # We re-seed the key on reuse so a returning visitor still works after a Railway
+    # restart wiped the in-process key cache (else their entity would 412-lock).
+    # Only a valid, non-revoked, demo-entity cookie is reused; logout revokes the
+    # token so it falls through to a fresh mint. A foreign cookie can't be forged
+    # (HS256), and is_demo_entity bars reusing a real owner's entity.
+    cookie = req.cookies.get(auth.AUTH_COOKIE_NAME)
+    if cookie:
+        try:
+            claims = auth.verify_session_token(
+                cookie, _auth_cfg(), auth.get_conn(), expected_typ="user")
+            existing = claims.get("ent", "")
+            if demo_limits.is_demo_entity(existing):
+                _seed_demo_key(existing)
+                _seed_demo_tech_profile(existing)
+                return JSONResponse({"entity_id": existing, "demo": True})
+        except (auth.TokenInvalid, ValueError):
+            pass  # invalid / expired / revoked / foreign -> mint fresh below
     entity_id = demo_limits.new_demo_entity()
     _seed_demo_key(entity_id)          # cache THIS visitor's encryption key
     _seed_demo_tech_profile(entity_id)  # default dev-news/alerts stack for them
@@ -1835,9 +1856,15 @@ async def alerts_scan_status(req: Request, scan_id: str):
         memory._validate_id(scan_id, kind="scan_id")
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
+    # Per-user: a scan id is readable ONLY by the entity that started it. The id is
+    # random + unguessable, but a leaked one (screenshot / log / copied URL) must not
+    # become a cross-visitor read of another entity's scan summary. A foreign or
+    # missing id both return 404 (no existence oracle). Codex final-review MAJOR.
+    _, entity_id, _ = _require_auth(req)
     result = scan_status.get(scan_id)
-    return result if result else JSONResponse(
-        status_code=404, content={"error": "scan not found"})
+    if not result or result.get("user_id") != entity_id:
+        return JSONResponse(status_code=404, content={"error": "scan not found"})
+    return result
 
 
 @core_app.get("/api/alerts")
