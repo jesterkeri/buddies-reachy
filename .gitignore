@@ -17,6 +17,11 @@ frontend/dist/
 DONE.md
 TASKS.md
 
+# internal-only — kept out of the public repo (competitive playbook / deploy mechanics)
+CLAUDE.md
+scripts/railway-set-secrets.ps1
+scripts/railway-set-secrets.sh
+
 # tts artifacts
 *.wav
 
