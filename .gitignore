@@ -34,3 +34,7 @@ sidecar/.test-storage/
 
 # persistence test/runtime homes
 .buddies-test/
+
+# brand asset tooling (internal)
+brand/SpaceMono-Bold.ttf
+brand/render_wordmark.py
