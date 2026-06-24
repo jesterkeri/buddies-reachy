@@ -39,7 +39,7 @@ function CopyButton({ value }: { value: string }) {
 
 function CommandRow({ label, command, note }: { label: string; command: string; note?: string }) {
   return (
-    <div className="border-2 border-white/10 bg-black/25 p-3">
+    <div className="border-2 border-white/10 bg-[#10131b] p-3">
       <div className="flex items-center justify-between gap-3 mb-2">
         <span className="font-display text-xs text-white">{label}</span>
         <CopyButton value={command} />
@@ -161,6 +161,7 @@ export default function ReachyMiniTab() {
   const [simUrl, setSimUrl] = useState('http://localhost:6080');
   const [health, setHealth] = useState<Record<Mode, ReachyHealth | null>>({ sim: null, hardware: null });
   const [checking, setChecking] = useState<Mode | null>(null);
+  const [streamOn, setStreamOn] = useState(false);
   const canEmbed = useMemo(() => /^https?:\/\//i.test(simUrl.trim()), [simUrl]);
 
   const runHealth = async (target: Mode, move = false) => {
@@ -201,6 +202,12 @@ export default function ReachyMiniTab() {
               <StatusPill label="sim smoke pending" tone="pending" />
               <StatusPill label="optional" tone="manual" />
             </div>
+          </div>
+
+          <div className="px-5 py-2 border-b-2 border-ink bg-[#10131b]">
+            <p className="text-[11px] font-mono text-white/60 leading-relaxed">
+              Reachy Mini is an optional desk-robot body for Buddy: she can speak and strike per-agent poses on real hardware or the MuJoCo simulator. It is fully detachable, so the web app runs fine without it. On this hosted demo the dots stay red because the robot and the simulator run on your own machine, not on the server. Follow the steps below to run it locally.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 xl:grid-cols-[1fr_360px] gap-4 p-4">
@@ -323,20 +330,29 @@ export default function ReachyMiniTab() {
                 <div className="p-3 space-y-3">
                   <input
                     value={simUrl}
-                    onChange={(event) => setSimUrl(event.target.value)}
+                    onChange={(event) => { setSimUrl(event.target.value); setStreamOn(false); }}
                     className="w-full px-3 py-2 bg-black/30 border-2 border-white/15 text-white text-[11px] font-mono focus:outline-none focus:border-[#F9D616]"
                     placeholder="http://localhost:6080"
                   />
                   <div className="aspect-video border-2 border-white/10 bg-black/30 overflow-hidden">
-                    {canEmbed ? (
+                    {streamOn && canEmbed ? (
                       <iframe
                         title="Reachy Mini simulator stream"
                         src={simUrl}
                         className="w-full h-full bg-black"
                       />
                     ) : (
-                      <div className="h-full flex items-center justify-center text-[11px] font-mono text-white/35">
-                        Waiting for a stream URL
+                      <div className="h-full flex flex-col items-center justify-center gap-2 text-[11px] font-mono text-white/35">
+                        <span>{canEmbed ? 'Stream not loaded yet' : 'Enter a stream URL above'}</span>
+                        <button
+                          type="button"
+                          disabled={!canEmbed}
+                          onClick={() => setStreamOn(true)}
+                          className="px-3 py-1 border-2 border-ink font-display text-[10px] uppercase disabled:opacity-40"
+                          style={{ backgroundColor: '#2BB6B3', color: '#0A0A0A' }}
+                        >
+                          Load stream
+                        </button>
                       </div>
                     )}
                   </div>

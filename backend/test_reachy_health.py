@@ -1,7 +1,13 @@
-"""Contract checks for the Reachy Mini health endpoint (GET /api/reachy/health)."""
+"""Contract checks for the Reachy Mini health endpoint (GET /api/reachy/health).
+
+These assert invariants that hold whether or not the reachy_mini SDK happens to
+be installed in the test environment (it is absent in CI, present on a dev box
+that ran the local sim setup), so the suite is not environment-dependent.
+"""
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import tempfile
 
@@ -12,6 +18,17 @@ os.environ.setdefault("BUDDIES_HOME", tempfile.mkdtemp(prefix="buddies-reachy-he
 import api
 import auth
 from fastapi.testclient import TestClient
+
+_REQUIRED_KEYS = {
+    "ok",
+    "mode",
+    "sdk_installed",
+    "daemon_cli",
+    "adapter_loaded",
+    "connected",
+    "motion_tested",
+    "error",
+}
 
 
 def _authed_client() -> tuple[TestClient, str]:
@@ -29,10 +46,7 @@ def test_reachy_health_requires_auth() -> None:
     assert client.get("/api/reachy/health").status_code == 401
 
 
-def test_reachy_health_reports_sdk_absent() -> None:
-    # In CI/dev the reachy_mini SDK is not installed, so the structured payload
-    # must honestly report it: adapter loads (it lazy-imports the SDK), but the
-    # body never connects, so ok is False and the error names the missing SDK.
+def test_reachy_health_payload_invariants() -> None:
     client, token = _authed_client()
     resp = client.get(
         "/api/reachy/health?mode=sim",
@@ -40,14 +54,26 @@ def test_reachy_health_reports_sdk_absent() -> None:
     )
     assert resp.status_code == 200
     body = resp.json()
-    assert body["ok"] is False
+    assert set(body) == _REQUIRED_KEYS
+    assert isinstance(body["sdk_installed"], bool)
+    assert isinstance(body["connected"], bool)
     assert body["mode"] == "sim"
-    assert body["sdk_installed"] is False
-    assert body["connected"] is False
-    assert body["motion_tested"] is False
-    assert "SDK is not installed" in body["error"]
-    # the adapter file itself imports cleanly (the SDK import is deferred)
-    assert body["adapter_loaded"] is True
+    # ok is true only when the adapter loaded AND a body connected
+    assert body["ok"] is (bool(body["adapter_loaded"]) and bool(body["connected"]))
+    # no motion can be reported without a connected body
+    assert not (body["motion_tested"] and not body["connected"])
+    # honest error wiring: missing SDK or unreachable body names the cause
+    if not body["sdk_installed"]:
+        assert "SDK is not installed" in body["error"]
+    elif not body["connected"]:
+        assert body["error"]  # daemon/body unreachable -> non-empty reason
+
+
+def test_reachy_health_check_function_matches_environment() -> None:
+    # the pure check function reflects the actual SDK presence in this env
+    result = api._reachy_health_check("sim", move=False)
+    assert result["sdk_installed"] is bool(importlib.util.find_spec("reachy_mini"))
+    assert result["adapter_loaded"] is True  # the adapter file always imports
 
 
 def test_reachy_health_unknown_mode_falls_back_to_sim() -> None:

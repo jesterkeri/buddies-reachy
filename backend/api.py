@@ -2006,9 +2006,25 @@ async def reachy_feed(req: Request, since_seq: int = 0, feed_epoch: str = ""):
     }
 
 
+def _find_daemon_cli() -> str:
+    """Locate the reachy-mini-daemon entry point. shutil.which only searches
+    PATH, but the daemon script is installed next to the interpreter (the venv
+    Scripts/bin dir), which isn't on PATH when the backend is launched directly
+    (e.g. `.venv/Scripts/python.exe api.py`). Fall back to the interpreter dir."""
+    found = shutil.which("reachy-mini-daemon")
+    if found:
+        return found
+    cand_dir = Path(sys.executable).resolve().parent
+    for name in ("reachy-mini-daemon.exe", "reachy-mini-daemon"):
+        cand = cand_dir / name
+        if cand.exists():
+            return str(cand)
+    return ""
+
+
 def _reachy_health_check(mode: str, move: bool) -> dict:
     sdk_spec = importlib.util.find_spec("reachy_mini")
-    daemon_path = shutil.which("reachy-mini-daemon")
+    daemon_path = _find_daemon_cli()
     result = {
         "ok": False,
         "mode": mode if mode in {"sim", "hardware"} else "sim",
@@ -2058,7 +2074,7 @@ async def reachy_health(req: Request, mode: str = "sim", move: str = ""):
             "ok": False,
             "mode": mode if mode in {"sim", "hardware"} else "sim",
             "sdk_installed": bool(importlib.util.find_spec("reachy_mini")),
-            "daemon_cli": shutil.which("reachy-mini-daemon") or "",
+            "daemon_cli": _find_daemon_cli(),
             "adapter_loaded": False,
             "connected": False,
             "motion_tested": False,
