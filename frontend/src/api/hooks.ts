@@ -93,6 +93,43 @@ export async function reachyIdle(enabled: boolean): Promise<{ ok: boolean; idle?
   return body;
 }
 
+export type ReachyBodyAction = 'start-sim' | 'start-hardware' | 'stop';
+
+export interface ReachyBodyStatus {
+  ok: boolean;
+  running: boolean;
+  mode: '' | 'sim' | 'hardware';
+  enabled?: boolean;
+  children?: { daemon?: { running: boolean }; bridge?: { running: boolean } };
+  bridge_url?: string;
+  error?: string;
+}
+
+/** Read whether a locally-spawned daemon/sim bridge is running (owner-only). */
+export async function getReachyBodyStatus(): Promise<ReachyBodyStatus> {
+  const res = await apiFetch('/api/reachy/body');
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.detail || `Body status failed (${res.status})`);
+  return body as ReachyBodyStatus;
+}
+
+/**
+ * Spawn/stop the local Reachy daemon (and, for the sim, the sim-view bridge) on
+ * the machine the backend runs on. This is the button-driven twin of the
+ * "start the sim from comms" chat path. Owner-only; never works on the hosted
+ * demo (the backend there can't reach your hardware or render your sim).
+ */
+export async function reachyBody(action: ReachyBodyAction): Promise<ReachyBodyStatus> {
+  const res = await apiFetch('/api/reachy/body', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.detail || `Body control failed (${res.status})`);
+  return body as ReachyBodyStatus;
+}
+
 export interface OutgoingMessagePayload {
   displayContent: string;
   agentContent?: string;

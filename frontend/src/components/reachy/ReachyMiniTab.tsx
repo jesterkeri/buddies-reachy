@@ -1,5 +1,8 @@
-import { useMemo, useState } from 'react';
-import { getReachyHealth, reachyPose, reachySay, reachyAnimate, reachyIdle, type ReachyHealth } from '../../api/hooks';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  getReachyHealth, reachyPose, reachySay, reachyAnimate, reachyIdle, reachyBody, getReachyBodyStatus,
+  type ReachyHealth, type ReachyBodyStatus, type ReachyBodyAction,
+} from '../../api/hooks';
 
 // Buddy is the only embodied agent; these are her body expressions. Each maps to
 // an underlying signature pose in the adapter, but the UI shows plain gestures so
@@ -226,6 +229,69 @@ function CommandRow({ label, command, note }: { label: string; command: string; 
   );
 }
 
+// "Wake the body" entry point. The button-driven twin of the chat path: the
+// backend spawns the daemon (+ sim bridge for sim) on the machine it runs on.
+// Owner only; reports "disabled" on the hosted demo / with the kill switch off.
+function BodyPowerCard({ status, busy, onStart, onStop }: {
+  status: ReachyBodyStatus | null;
+  busy: ReachyBodyAction | null;
+  onStart: (action: ReachyBodyAction) => void;
+  onStop: () => void;
+}) {
+  const disabled = status?.enabled === false;
+  const running = !!status?.running;
+  return (
+    <div className="border-2 border-ink bg-[#1a1d27] shadow-[3px_3px_0px_var(--color-ink)]">
+      <div className="px-4 py-2 border-b-2 border-ink flex items-center justify-between" style={{ backgroundColor: '#0A0A0A' }}>
+        <span className="font-display text-sm text-[#F9D616]">BODY POWER</span>
+        <span className="text-[9px] font-mono text-white/40">
+          {running ? `running · ${status?.mode || 'sim'}` : 'start the body from here or chat'}
+        </span>
+      </div>
+      <div className="p-3 space-y-3">
+        <p className="text-[11px] font-mono text-white/55 leading-relaxed">
+          Buddy can do this from chat too: say "start reachy" or "connect the reachy hardware" and she starts it for you. Owner only, and only on a local backend (the hosted demo can't reach your machine).
+        </p>
+        {disabled ? (
+          <p className="text-[10px] font-mono text-white/45 border-2 border-white/10 bg-black/25 p-2">
+            Local body control is disabled here (hosted demo, or BUDDIES_BODY_SPAWN=0). Run the backend on your own machine to use it.
+          </p>
+        ) : (
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => onStart('start-sim')}
+              className="py-2 border-2 border-ink font-display text-[11px] uppercase disabled:opacity-50 transition-all hover:translate-x-[1px] hover:translate-y-[1px]"
+              style={{ backgroundColor: running && status?.mode === 'sim' ? '#22c55e' : '#2BB6B3', color: '#0A0A0A' }}
+            >
+              {busy === 'start-sim' ? '...' : 'Start sim'}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => onStart('start-hardware')}
+              className="py-2 border-2 border-ink font-display text-[11px] uppercase disabled:opacity-50 transition-all hover:translate-x-[1px] hover:translate-y-[1px]"
+              style={{ backgroundColor: running && status?.mode === 'hardware' ? '#22c55e' : '#F9D616', color: '#0A0A0A' }}
+            >
+              {busy === 'start-hardware' ? '...' : 'Connect HW'}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null || !running}
+              onClick={onStop}
+              className="py-2 border-2 border-ink font-display text-[11px] uppercase disabled:opacity-50 transition-all hover:translate-x-[1px] hover:translate-y-[1px]"
+              style={{ backgroundColor: '#E41937', color: '#F2F4F3' }}
+            >
+              {busy === 'stop' ? '...' : 'Stop'}
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function StatusPill({ label, tone }: { label: string; tone: 'ready' | 'pending' | 'manual' }) {
   const colors = {
     ready: '#22c55e',
@@ -343,7 +409,51 @@ export default function ReachyMiniTab() {
   const [actionMsg, setActionMsg] = useState('');
   const [voiceText, setVoiceText] = useState('');
   const [idle, setIdle] = useState(false);
+  const [bodyStatus, setBodyStatus] = useState<ReachyBodyStatus | null>(null);
+  const [bodyBusy, setBodyBusy] = useState<ReachyBodyAction | null>(null);
   const canEmbed = useMemo(() => /^https?:\/\//i.test(simUrl.trim()), [simUrl]);
+
+  // Reflect any already-running daemon/bridge (and the disabled state on the
+  // hosted demo) on mount. Silent on failure — a non-owner just sees no card.
+  useEffect(() => {
+    let cancelled = false;
+    getReachyBodyStatus()
+      .then((s) => { if (!cancelled) setBodyStatus(s); })
+      .catch(() => { /* not reachable / not owner — leave the card in its default */ });
+    return () => { cancelled = true; };
+  }, []);
+
+  const runBody = async (action: ReachyBodyAction) => {
+    setBodyBusy(action);
+    setActionMsg('');
+    try {
+      const s = await reachyBody(action);
+      setBodyStatus(s);
+      // the control single-flight can return ok:false (busy / timed out) with a
+      // 200; surface that honestly instead of the optimistic "starting" message.
+      if (s.ok === false) {
+        setActionMsg(s.error || 'body control is busy, try again in a moment');
+        return;
+      }
+      if (action === 'stop') {
+        setStreamOn(false);
+        setActionMsg('Stopped the local daemon and sim bridge.');
+      } else if (action === 'start-sim') {
+        // light the SIM VIEW; the bridge shows "connecting" until frames arrive
+        setMode('sim');
+        setSimUrl(s.bridge_url || 'http://localhost:6080');
+        setStreamOn(true);
+        setActionMsg('Starting the simulator and sim view. Give it a few seconds to boot, then run CHECK.');
+      } else {
+        setMode('hardware');
+        setActionMsg('Connecting to the Reachy Mini hardware. Give it a few seconds, then run CHECK.');
+      }
+    } catch (error) {
+      setActionMsg(error instanceof Error ? error.message : 'body control failed');
+    } finally {
+      setBodyBusy(null);
+    }
+  };
 
   const runPose = async (agent: string) => {
     playR2Sound(POSES.find((p) => p.agent === agent)?.phrase ?? [{ freq: 600, to: 420, dur: 0.12 }]);
@@ -464,6 +574,13 @@ export default function ReachyMiniTab() {
                   </button>
                 ))}
               </div>
+
+              <BodyPowerCard
+                status={bodyStatus}
+                busy={bodyBusy}
+                onStart={runBody}
+                onStop={() => runBody('stop')}
+              />
 
               <div className="grid md:grid-cols-2 gap-3">
                 <ConnectionCard

@@ -174,6 +174,71 @@ def is_task_intent(content: str) -> tuple[bool, str]:
     return True, title[:160]
 
 
+# "Wake the body from comms" — detect a request to control the Reachy body in
+# chat and map it to one of reachy_supervisor's fixed actions. Kept narrow
+# because a match SPAWNS a local process.
+#
+# The ANCHOR must be Reachy/robot/body-SPECIFIC (Codex MAJOR): generic words like
+# "hardware", "daemon", "simulator", or "simulation" appear all over normal dev
+# chat ("connect my hardware wallet", "run a simulation of this queue", "stop the
+# daemon after tests") and must NOT spawn a process. So a match requires a
+# control verb AND one of these robot-specific anchors. The natural phrasing is
+# "start reachy" / "connect the reachy hardware" / "stop the robot".
+# `\brobot\b` is robot-specific (it won't match "robotics"); the niche
+# "robot framework" test tool is an accepted, benign, reversible false positive.
+_BODY_ANCHOR_RE = re.compile(
+    r"\b(reachy(?:\s*mini)?|robot|the\s+body)\b",
+    re.IGNORECASE,
+)
+_BODY_START_VERB_RE = re.compile(
+    r"\b(start|restart|wake|boot|launch|run|open|connect|activate|plug|"
+    r"fire\s*up|spin\s*up|bring\s*up|power\s*on|turn\s*on)\b",
+    re.IGNORECASE,
+)
+_BODY_STOP_VERB_RE = re.compile(
+    r"\b(stop|shutdown|shut\s*down|kill|disconnect|deactivate|"
+    r"power\s*off|turn\s*off|sleep)\b",
+    re.IGNORECASE,
+)
+# Explicit hardware signal — only meaningful once the robot anchor is present, so
+# "hardware wallet" can't reach here. A bare start (anchor + no sim/hardware
+# word) defaults to the SAFE simulator.
+_BODY_HARDWARE_RE = re.compile(
+    r"\b(hardware|physical|real\s+robot|plug|usb)\b",
+    re.IGNORECASE,
+)
+_BODY_SIM_RE = re.compile(r"\b(sim|simulator|simulation|simulated|virtual)\b",
+                          re.IGNORECASE)
+
+
+def is_body_intent(content: str) -> tuple[bool, str]:
+    """Detect a request to control the Reachy body from chat. Return
+    (detected, action) where action is 'start-sim' | 'start-hardware' | 'stop'.
+
+    Conservative by design — this triggers a process spawn — so it requires BOTH
+    a control verb AND a robot-specific anchor (reachy / the robot / the body);
+    generic 'sim'/'hardware'/'daemon' words alone never fire. STOP is checked
+    before START. A start that names neither sim nor hardware defaults to the
+    SAFE simulator (never auto-touch physical hardware on an ambiguous ask).
+    Both a start and a stop verb, or neither, returns (False, '') and the message
+    flows to normal chat."""
+    if not content or not _BODY_ANCHOR_RE.search(content):
+        return False, ""
+    is_stop = bool(_BODY_STOP_VERB_RE.search(content))
+    is_start = bool(_BODY_START_VERB_RE.search(content))
+    if is_stop and not is_start:
+        return True, "stop"
+    if is_start and not is_stop:
+        if _BODY_HARDWARE_RE.search(content):
+            return True, "start-hardware"
+        if _BODY_SIM_RE.search(content):
+            return True, "start-sim"
+        # bare "wake up reachy" / "start the robot" — default to the simulator.
+        return True, "start-sim"
+    # both verbs (e.g. "stop and restart") or neither: ambiguous, don't act.
+    return False, ""
+
+
 def has_temporal_request(content: str) -> bool:
     """#98 — True when the message names a specific time/day/recurrence
     ("tomorrow", "Friday", "at 5pm", "in 2 hours", "every Monday").

@@ -52,6 +52,7 @@ import tasks as task_store
 import scan_status
 import watch_loop
 import bounty_loop
+import reachy_supervisor
 import demo_limits
 import watch_subscriptions
 import auth
@@ -181,6 +182,7 @@ _BODY_CAPS = {
     ("POST", "/api/reachy/say"): 8 * 1024,
     ("POST", "/api/reachy/animate"): 4 * 1024,
     ("POST", "/api/reachy/idle"): 1024,
+    ("POST", "/api/reachy/body"): 1024,
     ("POST", "/api/agents/{agent_id}/worlds"): 64 * 1024,
     ("POST", "/api/messaging/sessions"): 64 * 1024,
     ("POST", "/api/messaging/sessions/{sid}/messages"): 64 * 1024,
@@ -874,6 +876,18 @@ async def send_message(sid: str, req: Request):
 
     # P1.3 write-ahead: record the user's turn before any LLM work.
     pending_log.append_current(entity_id, "chat_user", {"content": content, "session_id": sid})
+
+    # "Wake the body from comms" — the headline local Reachy capability. When the
+    # OWNER (a web user, not a device token) asks in chat to start the sim /
+    # connect the hardware / stop the robot, Buddy does it deterministically:
+    # spawning the local daemon (+ sim bridge) through the same allowlisted
+    # boundary the REACHY tab button uses, then confirming, with no LLM call.
+    # Gated to non-demo (no spawning on the shared backend) + the kill switch +
+    # the user type (only the owner drives the body, never a relayed device).
+    if typ == "user" and not demo_limits.demo_mode() and _body_spawn_enabled():
+        body_intent, body_action = triage.is_body_intent(content)
+        if body_intent:
+            return await _handle_body_comms(entity_id, body_action)
 
     # Triage: explicit @mention/name -> that agent answers AS itself; inferred or
     # untagged -> Buddy receptionist relays. The frontend's findTargetAgent uses
@@ -2340,6 +2354,119 @@ async def reachy_idle(req: Request):
     return {"ok": True, "idle": enabled}
 
 
+# ── Local body supervisor ("wake the body from comms") ──────────────────────
+# Spawns the reachy-mini daemon (+ sim bridge) on THIS machine. RCE-shaped, so
+# every surface that can reach it is gated: owner auth + _deny_in_demo (never on
+# the shared backend) + the BUDDIES_BODY_SPAWN kill switch. The supervisor itself
+# is mechanism-only and assumes these checks already passed.
+_BODY_ACTIONS = {"start-sim", "start-hardware", "stop"}
+
+
+def _body_spawn_enabled() -> bool:
+    """Kill switch for local process spawning. Defaults ON (the feature is the
+    point of the local build); set BUDDIES_BODY_SPAWN=0 to hard-disable."""
+    return os.environ.get("BUDDIES_BODY_SPAWN", "1").strip().lower() not in (
+        "0", "false", "no", "off", "")
+
+
+def _body_comms_reply_text(action: str, result: dict) -> str:
+    """Buddy's deterministic confirmation for a body-control turn (no LLM)."""
+    if not result.get("ok"):
+        err = result.get("error") or "something went wrong"
+        if action == "stop":
+            return f"I couldn't stop the robot: {err}."
+        what = "simulator" if action == "start-sim" else "hardware"
+        # only nudge about installing the SDK when that's plausibly the cause —
+        # a contention/timeout error shouldn't tell the user to pip install.
+        hint = ""
+        if "not found" in err.lower() or "install" in err.lower():
+            hint = " Make sure reachy_mini is installed (pip install \"reachy-mini[mujoco]\")."
+        return f"I couldn't start the {what}: {err}.{hint}"
+    if action == "stop":
+        return "Done, I've put Reachy to sleep. The sim and daemon are stopped."
+    if action == "start-sim":
+        url = result.get("bridge_url") or "http://127.0.0.1:6080"
+        return ("On it. I'm starting Reachy in the simulator now, give it a few "
+                "seconds to boot. You can watch the live sim in the REACHY tab, "
+                f"or open {url} directly. Say 'connect the reachy hardware' when "
+                "you want the physical robot instead.")
+    return ("On it. I'm connecting to the Reachy Mini hardware now, give it a few "
+            "seconds. Once it's up the REACHY tab health check goes green and the "
+            "control panel can drive it.")
+
+
+def _body_dispatch_blocking(action: str) -> dict:
+    """Drop the reused ReachyBody connection (the daemon is about to start/stop,
+    so the old connection is stale) then run the supervisor action. Runs in a
+    worker thread: _close_reachy_body() calls neutral() which BLOCKS, so it must
+    never touch the event loop. Never raises — returns an {ok:False,...} dict."""
+    try:
+        _close_reachy_body()
+        if action == "stop":
+            return reachy_supervisor.stop()
+        return reachy_supervisor.start(action)
+    except Exception as exc:
+        print(f"[reachy] body dispatch error: {type(exc).__name__}: {exc}")
+        return {"ok": False, "error": f"body control failed ({type(exc).__name__})"}
+
+
+async def _run_body_control(action: str) -> dict:
+    """Run a body start/stop through the SHARED Reachy control single-flight
+    (Codex MAJOR): the same semaphore + shield + timeout that poses/animate/idle
+    use, so a body restart can't race a pose and repeated starts/stops can't pile
+    worker threads (a hung _close_reachy_body holds the one slot; concurrent
+    callers get a fast 'already running' instead of spawning more threads). stop
+    can reap two children (~10s each) so it gets a longer ceiling than start."""
+    timeout = 30.0 if action == "stop" else 20.0
+    return await _run_reachy_control(_body_dispatch_blocking, action, timeout=timeout)
+
+
+async def _handle_body_comms(entity_id: str, action: str) -> dict:
+    """Run a chat-triggered body-control action and return Buddy's deterministic
+    reply (the agentResponse shape send_message returns)."""
+    result = await _run_body_control(action)
+    text = _body_comms_reply_text(action, result)
+    # War-room provenance, same as other deterministic Buddy actions.
+    channel.publish(entity_id, "Buddy", "Team", text)
+    return {"agentResponse": {
+        "text": text,
+        "responseId": f"resp-{uuid.uuid4().hex[:10]}",
+        "actualAgent": "Buddy",
+    }}
+
+
+@core_app.post("/api/reachy/body")
+async def reachy_body(req: Request):
+    # Spawns/stops a local OS process (daemon + sim bridge). Never in the shared
+    # demo; owner only; behind the kill switch. This is the spawn boundary — see
+    # reachy_supervisor for the fixed-argv / scrubbed-env guarantees.
+    _deny_in_demo()
+    _require_auth(req)
+    if not _body_spawn_enabled():
+        raise HTTPException(403, "local body control is disabled (BUDDIES_BODY_SPAWN=0)")
+    body = await _json_body(req)
+    action = str(body.get("action") or "").strip()
+    if action not in _BODY_ACTIONS:
+        raise HTTPException(400, "unknown body action")
+    # Goes through the shared Reachy control single-flight (semaphore + timeout),
+    # same as the chat path — see _run_body_control.
+    return await _run_body_control(action)
+
+
+@core_app.get("/api/reachy/body")
+async def reachy_body_status(req: Request):
+    _require_auth(req)
+    # In the demo (or with the flag off) there is no spawning; report a benign
+    # disabled status instead of 403 so the UI can show "disabled" cleanly.
+    if demo_limits.demo_mode() or not _body_spawn_enabled():
+        return {"ok": True, "running": False, "mode": "", "enabled": False,
+                "children": {"daemon": {"running": False}, "bridge": {"running": False}},
+                "bridge_url": ""}
+    st = await asyncio.to_thread(reachy_supervisor.status)
+    st["enabled"] = True
+    return st
+
+
 @core_app.post("/api/reachy/speak")
 async def reachy_speak(req: Request):
     _, _, typ, _, _ = _require_auth_or_device(req, allowed_device_scopes={"tts:invoke"})
@@ -2851,10 +2978,15 @@ async def _auth_retention_worker() -> None:
 
 @core_app.on_event("shutdown")
 async def _close_reachy_on_shutdown():
-    # stop the idle loop + release the reused ReachyBody connection
+    # stop the idle loop + release the reused ReachyBody connection, and reap any
+    # daemon/bridge this backend spawned so it doesn't outlive the process.
     global _reachy_idle
     _reachy_idle = False
     _close_reachy_body()
+    try:
+        reachy_supervisor.shutdown()
+    except Exception:
+        pass
 
 
 @core_app.on_event("startup")

@@ -90,3 +90,89 @@ def test_idle_toggle(monkeypatch) -> None:
     off = client.post("/api/reachy/idle", json={"enabled": False}, cookies=cookies, headers=headers)
     assert off.status_code == 200 and off.json()["idle"] is False
     assert api._reachy_idle is False
+
+
+# ── /api/reachy/body (local spawn boundary) ─────────────────────────────────
+# The supervisor is monkeypatched in every test below, so none spawn a process.
+
+def test_body_requires_auth() -> None:
+    client = TestClient(api.core_app)
+    assert client.post("/api/reachy/body", json={"action": "start-sim"}).status_code == 401
+    assert client.get("/api/reachy/body").status_code == 401
+
+
+def test_body_rejects_unknown_action(monkeypatch) -> None:
+    # validation is before any spawn dispatch
+    assert _post("/api/reachy/body", {"action": "rm-rf"}).status_code == 400
+
+
+def test_body_denied_in_demo(monkeypatch) -> None:
+    monkeypatch.setattr(api.demo_limits, "demo_mode", lambda: True)
+    client, cookies, headers = _authed()
+    r = client.post("/api/reachy/body", json={"action": "start-sim"},
+                    cookies=cookies, headers=headers)
+    assert r.status_code == 403
+
+
+def test_body_disabled_by_kill_switch(monkeypatch) -> None:
+    monkeypatch.setenv("BUDDIES_BODY_SPAWN", "0")
+    client, cookies, headers = _authed()
+    r = client.post("/api/reachy/body", json={"action": "start-sim"},
+                    cookies=cookies, headers=headers)
+    assert r.status_code == 403
+
+
+def test_body_start_dispatches_to_supervisor(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(api.reachy_supervisor, "start",
+                        lambda action: calls.append(action) or {
+                            "ok": True, "running": True, "mode": "sim",
+                            "bridge_url": "http://127.0.0.1:6080", "children": {}})
+    client, cookies, headers = _authed()
+    r = client.post("/api/reachy/body", json={"action": "start-sim"},
+                    cookies=cookies, headers=headers)
+    assert r.status_code == 200 and r.json()["running"] is True
+    assert calls == ["start-sim"]
+
+
+def test_body_stop_dispatches_to_supervisor(monkeypatch) -> None:
+    called = {"stop": False}
+    monkeypatch.setattr(api.reachy_supervisor, "stop",
+                        lambda: called.__setitem__("stop", True) or {
+                            "ok": True, "running": False, "mode": "", "children": {}})
+    client, cookies, headers = _authed()
+    r = client.post("/api/reachy/body", json={"action": "stop"},
+                    cookies=cookies, headers=headers)
+    assert r.status_code == 200 and r.json()["running"] is False
+    assert called["stop"] is True
+
+
+def test_body_status_reports_disabled_in_demo(monkeypatch) -> None:
+    monkeypatch.setattr(api.demo_limits, "demo_mode", lambda: True)
+    client, cookies, headers = _authed()
+    r = client.get("/api/reachy/body", cookies=cookies, headers=headers)
+    assert r.status_code == 200 and r.json()["enabled"] is False
+
+
+def test_comms_hook_starts_sim_and_returns_buddy_reply(monkeypatch) -> None:
+    # the headline path: a chat turn "start the sim" spawns via the supervisor
+    # (monkeypatched) and returns Buddy's deterministic confirmation, no LLM call.
+    calls = []
+    monkeypatch.setattr(api.reachy_supervisor, "start",
+                        lambda action: calls.append(action) or {
+                            "ok": True, "running": True, "mode": "sim",
+                            "bridge_url": "http://127.0.0.1:6080", "children": {}})
+    api.SESSIONS["sid-body-test"] = {
+        "agentId": "buddy", "userId": "ent-reachy-owner", "messages": []}
+    try:
+        client, cookies, headers = _authed()
+        r = client.post("/api/messaging/sessions/sid-body-test/messages",
+                        json={"content": "start reachy in the sim"},
+                        cookies=cookies, headers=headers)
+        assert r.status_code == 200
+        resp = r.json()["agentResponse"]
+        assert resp["actualAgent"] == "Buddy"
+        assert "simulator" in resp["text"].lower()
+        assert calls == ["start-sim"]
+    finally:
+        api.SESSIONS.pop("sid-body-test", None)
