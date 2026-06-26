@@ -64,24 +64,33 @@ class SimRenderer:
         self._w, self._h = width, height
         self._camera = 0 if self._model.ncam > 0 else -1
         self.period = 1.0 / max(1, fps)
-        self._qadr = {n: self._qpos_adr(n) for n in _ACTUATED + _ANTENNAS}
+        # Drive the position actuators to the joint targets and step physics so
+        # the Stewart-platform passive joints settle via the model's equality
+        # constraints. A single mj_forward leaves the closed loop unsolved and
+        # renders a sagged head; gravity is off so the (un-welded) base doesn't
+        # fall while the actuators hold the pose.
+        self._model.opt.gravity[:] = 0
+        self._act_idx = {n: self._actuator_idx(n) for n in _ACTUATED + _ANTENNAS}
+        dt = float(self._model.opt.timestep) or 0.002
+        self._settle_steps = max(1, int(round(0.6 / dt)))         # first frame: settle from rest
+        self._track_steps = max(1, int(round(self.period / dt)))  # later frames: ~real-time
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.connected = False
         self._shape_warned = False
         self._jpeg = self._encode(Image.new("RGB", (width, height), (26, 29, 39)))
 
-    def _qpos_adr(self, name: str) -> int:
-        jid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_JOINT, name)
-        if jid < 0:
-            # mj_name2id returns -1 for an unknown joint; indexing jnt_qposadr[-1]
-            # would silently map onto the last joint and render a misleading pose.
-            # Fail loud at startup instead (an SDK/MJCF change broke the mapping).
+    def _actuator_idx(self, name: str) -> int:
+        aid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+        if aid < 0:
+            # mj_name2id returns -1 for an unknown actuator; a silent mismatch
+            # would drive the wrong joint and render a misleading pose. Fail loud
+            # at startup instead (an SDK/MJCF change broke the mapping).
             raise ValueError(
-                f"joint '{name}' is missing from the Reachy MJCF "
+                f"actuator '{name}' is missing from the Reachy MJCF "
                 f"(SDK/model mismatch); refusing to render a misleading pose"
             )
-        return int(self._model.jnt_qposadr[jid])
+        return int(aid)
 
     @staticmethod
     def _encode(img) -> bytes:
@@ -104,6 +113,7 @@ class SimRenderer:
                 try:
                     with ReachyMini() as rm:
                         self.connected = True
+                        first = True
                         while not self._stop.is_set():
                             try:
                                 head, ant = rm.get_current_joint_positions()
@@ -112,18 +122,23 @@ class SimRenderer:
                                 break  # drop the connection and retry
                             # zip() would truncate silently if the SDK changed its
                             # tuple lengths; require an exact match, else hold the
-                            # last pose (don't render a partial/misleading one).
+                            # last targets (don't drive a partial/misleading pose).
                             if len(head) == len(_ACTUATED) and len(ant) == len(_ANTENNAS):
                                 for n, v in zip(_ACTUATED, head):
-                                    self._data.qpos[self._qadr[n]] = v
+                                    self._data.ctrl[self._act_idx[n]] = v
                                 for n, v in zip(_ANTENNAS, ant):
-                                    self._data.qpos[self._qadr[n]] = v
+                                    self._data.ctrl[self._act_idx[n]] = v
                             elif not self._shape_warned:
                                 self._shape_warned = True
                                 print(f"[sim-bridge] unexpected joint readback shape "
                                       f"(head={len(head)}, antennas={len(ant)}); the SDK "
                                       f"may have changed — holding the last pose")
-                            mujoco.mj_forward(self._model, self._data)
+                            # settle the parallel linkage on the first frame, then
+                            # step ~real-time per frame so the render tracks motion
+                            steps = self._settle_steps if first else self._track_steps
+                            first = False
+                            for _ in range(steps):
+                                mujoco.mj_step(self._model, self._data)
                             renderer.update_scene(self._data, camera=self._camera)
                             jpeg = self._encode(Image.fromarray(renderer.render()))
                             with self._lock:
