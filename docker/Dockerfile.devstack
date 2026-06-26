@@ -1,0 +1,54 @@
+# Local full-stack DEV/TEST image — proves the WHOLE thing runs reproducibly in
+# clean Linux, not just on a dev's machine: the deployable app (Python backend +
+# Node sidecar + Caddy + the built frontend) PLUS the reachy stack (sim daemon +
+# sim bridge) rendering HEADLESSLY with software GL (MUJOCO_GL=osmesa, no GPU).
+#
+# This is NOT the production image — that is ./Dockerfile (backend-only, Railway).
+# Build/run via docker-compose.devstack.yml. Secrets are injected at runtime from
+# backend/.env (env_file), never baked into the image.
+FROM node:20-bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONUNBUFFERED=1 \
+    MUJOCO_GL=osmesa
+
+# Caddy: copy the static binary from the official image instead of its apt repo.
+# Docker Hub stays reachable even when the cloudsmith apt mirror times out on a
+# slow network (that mirror is exactly what failed the apt-repo approach here).
+COPY --from=caddy:2 /usr/bin/caddy /usr/bin/caddy
+
+# Python 3.11 + the OSMesa software-GL stack MuJoCo needs to render offscreen
+# without a GPU or a display. Acquire::Retries rides out a flaky/slow mirror.
+RUN apt-get -o Acquire::Retries=6 update \
+ && apt-get -o Acquire::Retries=6 install -y --no-install-recommends \
+      python3 python3-venv python3-pip ca-certificates curl \
+      libosmesa6 libgl1 libglfw3 \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Python deps in a venv: the app's requirements + the reachy SDK with MuJoCo +
+# Pillow (the bridge's JPEG encoder).
+ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH
+RUN python3 -m venv /opt/venv
+COPY backend/requirements.txt /app/backend/requirements.txt
+RUN pip install --upgrade pip \
+ && pip install --retries 6 --timeout 180 -r /app/backend/requirements.txt \
+ && pip install --retries 6 --timeout 180 "reachy-mini[mujoco]" pillow
+
+# Sidecar deps.
+COPY sidecar/package.json /app/sidecar/package.json
+RUN cd /app/sidecar && npm install --omit=dev
+
+# Frontend deps (cached layer), then the full source, then build to dist/.
+COPY frontend/package.json /app/frontend/package.json
+RUN cd /app/frontend && npm install
+COPY . /app
+RUN cd /app/frontend && npm run build \
+ && sed -i 's/\r$//' /app/docker/start-devstack.sh \
+ && chmod +x /app/docker/start-devstack.sh
+
+EXPOSE 8080 6080
+CMD ["/app/docker/start-devstack.sh"]

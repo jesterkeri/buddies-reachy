@@ -1,0 +1,36 @@
+# Full-stack local DEV/TEST: the deployable app + the reachy sim stack (daemon +
+# bridge) rendering headlessly with software GL, all in one reproducible Linux
+# container. Proves the whole thing runs off a dev's machine.
+#
+#   docker compose -f docker-compose.devstack.yml up --build
+#   open http://localhost:8080            # the app (sign in / demo)
+#   open http://localhost:6080            # the raw sim stream (no auth)
+#
+# Secrets (0G creds, BUDDIES_AUTH_SECRET, optional BUDDIES_OWNER_WALLET) come from
+# backend/.env at runtime via env_file — they are NEVER baked into the image.
+# Voice/TTS is intentionally NOT exercised here (a container has no audio device);
+# test voice natively on a real machine.
+services:
+  devstack:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.devstack
+    image: buddies-reachy-devstack
+    env_file:
+      - backend/.env
+    environment:
+      PORT: "8080"
+      MUJOCO_GL: osmesa
+      BUDDIES_BIND_HOST: 127.0.0.1
+      BUDDIES_PUBLIC_ORIGIN: http://localhost:8080
+      BUDDIES_AUTH_CHAIN_ALLOWLIST: "16661"
+      BUDDIES_COOKIE_SECURE: "0"
+      STORAGE_BACKEND: local
+    ports:
+      - "8080:8080"   # app: built frontend + proxied API
+      - "6080:6080"   # sim bridge: the SIM VIEW stream
+    volumes:
+      - devstack-data:/data
+
+volumes:
+  devstack-data:

@@ -1,0 +1,42 @@
+# Build context filter for docker/Dockerfile.devstack. Unlike the root
+# .dockerignore (Railway image, which excludes frontend/), this image NEEDS the
+# frontend source to build it. Still keep secrets + heavy/local dirs out.
+
+# Secrets — never bake into the image (compose injects backend/.env at runtime).
+.env
+*.env
+**/.env
+!.env.example
+
+# Git + local ledgers.
+.git
+.gitignore
+DONE.md
+TASKS.md
+CLAUDE.md
+
+# Local Python venv + caches (deps installed fresh in the image).
+.venv
+**/__pycache__
+*.pyc
+.pytest_cache
+.pytest-tmp-*
+
+# Node deps — installed fresh in the image.
+**/node_modules
+
+# Pre-built outputs (frontend is built inside the image).
+frontend/dist
+dist
+
+# Deploy scaffolding / local-only.
+.vercel
+.buddies-test
+sidecar/.test-storage
+brand/SpaceMono-Bold.ttf
+brand/render_wordmark.py
+
+# OS cruft + tts artifacts.
+.DS_Store
+Thumbs.db
+*.wav

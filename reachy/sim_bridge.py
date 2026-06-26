@@ -38,13 +38,27 @@ _ACTUATED = ["yaw_body", "stewart_1", "stewart_2", "stewart_3",
              "stewart_4", "stewart_5", "stewart_6"]
 _ANTENNAS = ["right_antenna", "left_antenna"]
 
+# Polls /frame.jpg client-side instead of relying on MJPEG multipart, which some
+# browsers won't live-refresh inside an iframe. /stream stays available for
+# direct <img> use; this page is what the SIM VIEW iframe loads.
 _PAGE = (
     b"<!doctype html><html><head><meta charset=utf-8>"
     b"<title>Reachy Mini sim</title><style>"
     b"html,body{margin:0;height:100%;background:#1a1d27;overflow:hidden}"
-    b"img{width:100%;height:100%;object-fit:contain;display:block}"
-    b"</style></head><body><img src=\"/stream\" alt=\"Reachy Mini simulator\">"
-    b"</body></html>"
+    b"img{width:100%;height:100%;object-fit:contain;display:none}"
+    b"#m{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;"
+    b"color:#8a93a6;font:13px monospace;letter-spacing:1px}"
+    b"</style></head><body>"
+    b"<div id=m>connecting to sim...</div>"
+    b"<img id=v alt=\"Reachy Mini simulator\">"
+    b"<script>"
+    b"var v=document.getElementById('v'),m=document.getElementById('m');"
+    b"function t(){var i=new Image();"
+    b"i.onload=function(){v.src=i.src;v.style.display='block';m.style.display='none';setTimeout(t,33);};"
+    b"i.onerror=function(){v.style.display='none';m.style.display='flex';setTimeout(t,500);};"
+    b"i.src='/frame.jpg?t='+Date.now();}"
+    b"t();"
+    b"</script></body></html>"
 )
 
 
@@ -63,6 +77,16 @@ class SimRenderer:
         self._model = mujoco.MjModel.from_xml_path(_scene_path())
         self._data = mujoco.MjData(self._model)
         self._w, self._h = width, height
+        # the model's default offscreen framebuffer is 640x480; raise it so a
+        # larger Renderer doesn't raise "image width > framebuffer width".
+        self._model.vis.global_.offwidth = max(int(self._model.vis.global_.offwidth), width)
+        self._model.vis.global_.offheight = max(int(self._model.vis.global_.offheight), height)
+        # Multisample anti-aliasing for the offscreen render. Without it every
+        # edge (and the floor grid) has hard jaggies that crawl/shimmer when the
+        # robot moves — that is the eye strain, and the big quality gap vs the
+        # native MuJoCo viewer (which is anti-aliased). Software GL (osmesa, used
+        # in the Docker image) can be slow with MSAA, so back it off there.
+        self._model.vis.quality.offsamples = 2 if os.environ.get("MUJOCO_GL", "").lower() == "osmesa" else 8
         self._camera = 0 if self._model.ncam > 0 else -1
         self.period = 1.0 / max(1, fps)
         # Drive the position actuators to the joint targets and step physics so
@@ -96,7 +120,7 @@ class SimRenderer:
     @staticmethod
     def _encode(img) -> bytes:
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=80)
+        img.save(buf, format="JPEG", quality=92)
         return buf.getvalue()
 
     def latest(self) -> bytes:
@@ -116,6 +140,7 @@ class SimRenderer:
                         self.connected = True
                         first = True
                         while not self._stop.is_set():
+                            loop_start = time.perf_counter()
                             try:
                                 head, ant = rm.get_current_joint_positions()
                             except Exception:
@@ -144,7 +169,9 @@ class SimRenderer:
                             jpeg = self._encode(Image.fromarray(renderer.render()))
                             with self._lock:
                                 self._jpeg = jpeg
-                            time.sleep(self.period)
+                            # pace to the target fps using the actual work time,
+                            # so render+step+encode overhead doesn't drop the rate
+                            time.sleep(max(0.0, self.period - (time.perf_counter() - loop_start)))
                 except Exception:
                     # daemon down / not reachable: keep serving the last frame
                     self.connected = False
@@ -196,9 +223,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Reachy Mini sim view MJPEG bridge")
     ap.add_argument("--host", default="127.0.0.1")  # loopback only
     ap.add_argument("--port", type=int, default=6080)
-    ap.add_argument("--fps", type=int, default=15)
-    ap.add_argument("--width", type=int, default=640)
-    ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--width", type=int, default=1280)   # 16:9 720p to fill the SIM VIEW frame sharply
+    ap.add_argument("--height", type=int, default=720)
     args = ap.parse_args()
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"[sim-bridge] WARNING: binding non-loopback host {args.host!r} — the "

@@ -1,0 +1,35 @@
+# DEV/TEST Caddy: one listener on $PORT that serves the built SPA frontend AND
+# proxies the API to the loopback backend. (The production Caddyfile only proxies
+# the API — there the frontend is on Vercel.) Plaintext HTTP; no ACME.
+{
+	auto_https off
+}
+
+:{$PORT} {
+	# Core app (FastAPI :3000): REST API + Socket.IO transport.
+	@core path /api/* /socket.io/*
+	handle @core {
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up X-Forwarded-Proto {http.request.scheme}
+			header_up X-Forwarded-Host {http.request.host}
+		}
+	}
+
+	# Config app (FastAPI :3001): session / tasks / config / onboarding / feed.
+	@config path /session-event /session /session/* /tasks /tasks/* /config /config/* /onboarding /autonomous-messages
+	handle @config {
+		reverse_proxy 127.0.0.1:3001 {
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up X-Forwarded-Proto {http.request.scheme}
+			header_up X-Forwarded-Host {http.request.host}
+		}
+	}
+
+	# Everything else: serve the built single-page frontend (SPA fallback).
+	handle {
+		root * /app/frontend/dist
+		try_files {path} /index.html
+		file_server
+	}
+}

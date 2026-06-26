@@ -45,6 +45,54 @@ export async function getReachyHealth(mode: 'sim' | 'hardware', move = false): P
   return body as ReachyHealth;
 }
 
+/** Drive the robot to an agent's signature pose (or 'neutral'); it holds the pose. */
+export async function reachyPose(agent: string): Promise<{ ok: boolean; agent?: string; error?: string }> {
+  const res = await apiFetch('/api/reachy/pose', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.detail || `Pose failed (${res.status})`);
+  return body;
+}
+
+/** Make Buddy speak the given text aloud through the local machine's speakers. */
+export async function reachySay(text: string): Promise<{ ok: boolean; error?: string }> {
+  const res = await apiFetch('/api/reachy/say', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.detail || `Voice failed (${res.status})`);
+  return body;
+}
+
+/** Play a multi-step animation (dance/nod/shake/wiggle/look_around/celebrate). */
+export async function reachyAnimate(name: string): Promise<{ ok: boolean; animation?: string; error?: string }> {
+  const res = await apiFetch('/api/reachy/animate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.detail || `Animation failed (${res.status})`);
+  return body;
+}
+
+/** Toggle the background idle animation (subtle moves so the robot reads as alive). */
+export async function reachyIdle(enabled: boolean): Promise<{ ok: boolean; idle?: boolean }> {
+  const res = await apiFetch('/api/reachy/idle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || body.detail || `Idle toggle failed (${res.status})`);
+  return body;
+}
+
 export interface OutgoingMessagePayload {
   displayContent: string;
   agentContent?: string;

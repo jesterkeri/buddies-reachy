@@ -177,6 +177,10 @@ _BODY_CAPS = {
     ("POST", "/api/auth/logout"): 1024,
     ("POST", "/api/admin/devices"): 8 * 1024,
     ("POST", "/api/reachy/speak"): 64 * 1024,
+    ("POST", "/api/reachy/pose"): 4 * 1024,
+    ("POST", "/api/reachy/say"): 8 * 1024,
+    ("POST", "/api/reachy/animate"): 4 * 1024,
+    ("POST", "/api/reachy/idle"): 1024,
     ("POST", "/api/agents/{agent_id}/worlds"): 64 * 1024,
     ("POST", "/api/messaging/sessions"): 64 * 1024,
     ("POST", "/api/messaging/sessions/{sid}/messages"): 64 * 1024,
@@ -2123,6 +2127,219 @@ async def reachy_health(req: Request, mode: str = "sim", move: str = ""):
     return result
 
 
+_REACHY_POSE_AGENTS = {"Chief", "Hawk", "Radar", "Bounty Hunter", "Buddy"}
+
+# A single REUSED ReachyBody connection so each pose command doesn't pay the
+# daemon-connect cost on every click (the latency the user noticed). Lazily
+# opened, reconnected if it drops, closed at shutdown. Control ops are serialized
+# by _reachy_health_sem, so this is only touched one-at-a-time.
+_reachy_adapter_mod = None
+_reachy_body = None
+_reachy_body_lock = threading.Lock()
+
+
+def _load_reachy_adapter():
+    """Load (once, then cache) the detachable reachy_adapter from its fixed repo
+    path. It lazy-imports the SDK, so this works whether or not reachy_mini is
+    installed."""
+    global _reachy_adapter_mod
+    if _reachy_adapter_mod is not None:
+        return _reachy_adapter_mod
+    adapter_path = Path(__file__).resolve().parents[1] / "reachy" / "reachy_adapter.py"
+    spec = importlib.util.spec_from_file_location("buddies_reachy_adapter", adapter_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("reachy adapter could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    _reachy_adapter_mod = module
+    return module
+
+
+def _get_reachy_body():
+    """Return a connected, REUSED ReachyBody (opening/reconnecting as needed), or
+    None if the daemon/body isn't reachable. Keeping one connection alive removes
+    the per-command connect latency."""
+    global _reachy_body
+    with _reachy_body_lock:
+        if _reachy_body is not None:
+            try:
+                if _reachy_body.available:
+                    return _reachy_body
+            except Exception:
+                pass
+            try:
+                _reachy_body.__exit__(None, None, None)
+            except Exception:
+                pass
+            _reachy_body = None
+        try:
+            body = _load_reachy_adapter().ReachyBody()
+            body.__enter__()
+            if body.available:
+                _reachy_body = body
+                return body
+            try:
+                body.__exit__(None, None, None)
+            except Exception:
+                pass
+        except Exception as exc:
+            print(f"[reachy] body connect error: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _close_reachy_body() -> None:
+    global _reachy_body
+    with _reachy_body_lock:
+        if _reachy_body is not None:
+            try:
+                _reachy_body.__exit__(None, None, None)
+            except Exception:
+                pass
+            _reachy_body = None
+
+
+def _reachy_pose_action(agent: str) -> dict:
+    body = _get_reachy_body()
+    if body is None:
+        return {"ok": False, "error": "Reachy Mini daemon or body is not reachable"}
+    try:
+        if agent == "neutral":
+            body.neutral(duration=0.4)
+        else:
+            body.play_pose(agent, duration=0.4)
+        return {"ok": True, "agent": agent}
+    except Exception as exc:
+        print(f"[reachy] pose error: {type(exc).__name__}: {exc}")
+        _close_reachy_body()  # drop a possibly-broken connection; next call reconnects fresh
+        return {"ok": False, "error": f"pose failed ({type(exc).__name__})"}
+
+
+def _reachy_say_local(text: str) -> dict:
+    try:
+        import pyttsx3
+        engine = pyttsx3.init()
+        engine.say(text)
+        engine.runAndWait()
+        try:
+            engine.stop()
+        except Exception:
+            pass
+        return {"ok": True}
+    except Exception as exc:
+        print(f"[reachy] say error: {type(exc).__name__}: {exc}")
+        return {"ok": False, "error": f"voice failed ({type(exc).__name__})"}
+
+
+async def _run_reachy_control(fn, *args, timeout: float):
+    """Run a robot-control op under the shared single-flight lock, shielded so a
+    wait_for timeout doesn't orphan-and-replace the worker (mirrors the health
+    endpoint). Returns an {ok:False,...} dict on contention/timeout."""
+    try:
+        await asyncio.wait_for(_reachy_health_sem.acquire(), timeout=0.05)
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": "a Reachy operation is already running"}
+    task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    task.add_done_callback(lambda _t: _reachy_health_sem.release())
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": "Reachy operation timed out"}
+
+
+_REACHY_ANIMATIONS = {"dance", "nod", "shake", "wiggle", "look_around", "celebrate"}
+_reachy_idle = False
+_reachy_idle_task = None
+
+
+def _reachy_animate_action(name: str) -> dict:
+    body = _get_reachy_body()
+    if body is None:
+        return {"ok": False, "error": "Reachy Mini daemon or body is not reachable"}
+    try:
+        if body.play_animation(name):
+            return {"ok": True, "animation": name}
+        return {"ok": False, "error": "unknown animation"}
+    except Exception as exc:
+        print(f"[reachy] animate error: {type(exc).__name__}: {exc}")
+        _close_reachy_body()
+        return {"ok": False, "error": f"animation failed ({type(exc).__name__})"}
+
+
+def _reachy_idle_step_fn() -> None:
+    body = _get_reachy_body()
+    if body is not None:
+        try:
+            body.idle_step()
+        except Exception:
+            _close_reachy_body()
+
+
+async def _reachy_idle_loop() -> None:
+    """Drive a subtle idle move every few seconds while idle is enabled and no
+    command holds the control lock, so the robot reads as alive between actions."""
+    while _reachy_idle:
+        await asyncio.sleep(4.0)
+        if not _reachy_idle or _reachy_health_sem.locked():
+            continue
+        try:
+            await asyncio.wait_for(_reachy_health_sem.acquire(), timeout=0.05)
+        except asyncio.TimeoutError:
+            continue
+        try:
+            await asyncio.to_thread(_reachy_idle_step_fn)
+        finally:
+            _reachy_health_sem.release()
+
+
+@core_app.post("/api/reachy/pose")
+async def reachy_pose(req: Request):
+    # robot control: never in the shared public demo; owner only (a non-demo
+    # backend is the local single owner, so _require_auth there IS the owner).
+    _deny_in_demo()
+    _require_auth(req)
+    body = await _json_body(req)
+    agent = str(body.get("agent") or "").strip()
+    if agent != "neutral" and agent not in _REACHY_POSE_AGENTS:
+        raise HTTPException(400, "unknown agent pose")
+    return await _run_reachy_control(_reachy_pose_action, agent, timeout=8)
+
+
+@core_app.post("/api/reachy/say")
+async def reachy_say(req: Request):
+    _deny_in_demo()
+    _require_auth(req)
+    body = await _json_body(req)
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "text required")
+    return await _run_reachy_control(_reachy_say_local, text[:500], timeout=20)
+
+
+@core_app.post("/api/reachy/animate")
+async def reachy_animate(req: Request):
+    _deny_in_demo()
+    _require_auth(req)
+    body = await _json_body(req)
+    name = str(body.get("name") or "").strip()
+    if name not in _REACHY_ANIMATIONS:
+        raise HTTPException(400, "unknown animation")
+    return await _run_reachy_control(_reachy_animate_action, name, timeout=15)
+
+
+@core_app.post("/api/reachy/idle")
+async def reachy_idle(req: Request):
+    global _reachy_idle, _reachy_idle_task
+    _deny_in_demo()
+    _require_auth(req)
+    body = await _json_body(req)
+    enabled = bool(body.get("enabled"))
+    _reachy_idle = enabled
+    if enabled and (_reachy_idle_task is None or _reachy_idle_task.done()):
+        _reachy_idle_task = asyncio.create_task(_reachy_idle_loop())
+    return {"ok": True, "idle": enabled}
+
+
 @core_app.post("/api/reachy/speak")
 async def reachy_speak(req: Request):
     _, _, typ, _, _ = _require_auth_or_device(req, allowed_device_scopes={"tts:invoke"})
@@ -2630,6 +2847,14 @@ async def _auth_retention_worker() -> None:
             await asyncio.wait_for(_STOP.wait(), timeout=6 * 60 * 60)
         except asyncio.TimeoutError:
             await asyncio.to_thread(lambda: auth.sweep(auth.get_conn()))
+
+
+@core_app.on_event("shutdown")
+async def _close_reachy_on_shutdown():
+    # stop the idle loop + release the reused ReachyBody connection
+    global _reachy_idle
+    _reachy_idle = False
+    _close_reachy_body()
 
 
 @core_app.on_event("startup")
