@@ -4,11 +4,12 @@ import { getReachyHealth, type ReachyHealth } from '../../api/hooks';
 type Mode = 'sim' | 'hardware';
 
 const COMMANDS = {
-  install: '.\\.venv\\Scripts\\python -m pip install reachy-mini pyttsx3',
+  install: '.\\.venv\\Scripts\\python -m pip install "reachy-mini[mujoco]" pillow pyttsx3',
   sim: 'reachy-mini-daemon --sim --no-media',
   poses: '.\\.venv\\Scripts\\python reachy\\reachy_adapter.py',
   voice: '.\\.venv\\Scripts\\python reachy\\voice.py',
   feed: '.\\.venv\\Scripts\\python reachy\\voice.py --listen-feed',
+  simview: '.\\.venv\\Scripts\\python reachy\\sim_bridge.py',
 };
 
 function CopyButton({ value }: { value: string }) {
@@ -326,9 +327,14 @@ export default function ReachyMiniTab() {
               <div className="border-2 border-ink bg-[#1a1d27] shadow-[3px_3px_0px_var(--color-ink)]">
                 <div className="px-4 py-2 border-b-2 border-ink flex items-center justify-between" style={{ backgroundColor: '#0A0A0A' }}>
                   <span className="font-display text-sm text-[#F9D616]">SIM VIEW</span>
-                  <span className="text-[9px] font-mono text-white/40">optional bridge</span>
+                  <span className="text-[9px] font-mono text-white/40">MJPEG bridge</span>
                 </div>
                 <div className="p-3 space-y-3">
+                  <CommandRow
+                    label="Start sim view"
+                    command={COMMANDS.simview}
+                    note="Streams the live simulation as MJPEG on http://localhost:6080. Keep the daemon running."
+                  />
                   <input
                     value={simUrl}
                     onChange={(event) => { setSimUrl(event.target.value); setStreamOn(false); }}
@@ -358,7 +364,7 @@ export default function ReachyMiniTab() {
                     )}
                   </div>
                   <p className="text-[10px] font-mono text-white/45">
-                    The stock Python simulator opens as a native window. This frame is for a local noVNC/WebRTC/MJPEG bridge if we add one.
+                    Renders the live robot from the running daemon. Start the bridge (command above) and the daemon, then Load stream. Local http only: the hosted demo can't embed a localhost stream.
                   </p>
                 </div>
               </div>
