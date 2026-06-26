@@ -32,7 +32,8 @@ from PIL import Image
 from reachy_mini import ReachyMini
 
 # Actuated joints, in the order get_current_joint_positions() returns its head
-# tuple; the Stewart-platform passive joints resolve from these via mj_forward.
+# tuple. These drive the model's position actuators (by name); stepping physics
+# then settles the Stewart-platform passive joints via the equality constraints.
 _ACTUATED = ["yaw_body", "stewart_1", "stewart_2", "stewart_3",
              "stewart_4", "stewart_5", "stewart_6"]
 _ANTENNAS = ["right_antenna", "left_antenna"]
