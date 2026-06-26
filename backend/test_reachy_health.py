@@ -7,6 +7,7 @@ that ran the local sim setup), so the suite is not environment-dependent.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import tempfile
@@ -103,3 +104,30 @@ def test_reachy_health_unknown_mode_falls_back_to_sim() -> None:
     )
     assert resp.status_code == 200
     assert resp.json()["mode"] == "sim"
+
+
+class _BlockedSemaphore:
+    """Stands in for the health-check semaphore and never grants acquire within
+    the endpoint's 50ms window, so the busy short-circuit is exercised
+    deterministically without racing two real requests through TestClient (which
+    serializes them through its per-request portal anyway)."""
+
+    async def acquire(self) -> bool:
+        await asyncio.sleep(3600)
+        return True
+
+    def release(self) -> None:  # pragma: no cover - never reached (acquire blocks)
+        pass
+
+
+def test_reachy_health_reports_busy_when_a_check_is_in_flight(monkeypatch) -> None:
+    # regression guard for the r1 DoS fix: a second caller must get a fast "busy"
+    # reply instead of stacking another worker thread while a check holds the lock
+    monkeypatch.setattr(api, "_reachy_health_sem", _BlockedSemaphore())
+    client, token = _authed_client()
+    resp = client.get(
+        "/api/reachy/health?mode=sim",
+        cookies={auth.AUTH_COOKIE_NAME: token},
+    )
+    assert resp.status_code == 200
+    assert "already running" in resp.json()["error"]
