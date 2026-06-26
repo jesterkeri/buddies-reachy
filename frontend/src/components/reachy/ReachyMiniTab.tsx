@@ -117,7 +117,7 @@ function ConnectionCard({
       <div className="p-3 space-y-3">
         <div className="grid grid-cols-2 gap-2">
           <HealthDot ok={!!health?.sdk_installed} label="SDK" />
-          <HealthDot ok={!!health?.daemon_cli} label="CLI" />
+          <HealthDot ok={!!health?.daemon_cli_found} label="CLI" />
           <HealthDot ok={!!health?.adapter_loaded} label="Adapter" />
           <HealthDot ok={!!health?.connected} label="Body" />
         </div>
@@ -177,6 +177,7 @@ export default function ReachyMiniTab() {
           mode: target,
           sdk_installed: false,
           daemon_cli: '',
+          daemon_cli_found: false,
           adapter_loaded: false,
           connected: false,
           motion_tested: false,

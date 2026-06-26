@@ -2022,14 +2022,23 @@ def _find_daemon_cli() -> str:
     return ""
 
 
-def _reachy_health_check(mode: str, move: bool) -> dict:
+# Bounds concurrent health checks: asyncio.wait_for can't cancel the worker
+# thread it wraps, so without this a hanging daemon/body discovery would let
+# repeated calls pile up orphaned worker threads. One check at a time.
+_reachy_health_sem = asyncio.Semaphore(1)
+
+
+def _reachy_health_check(mode: str, move: bool, redact_paths: bool = False) -> dict:
     sdk_spec = importlib.util.find_spec("reachy_mini")
     daemon_path = _find_daemon_cli()
     result = {
         "ok": False,
         "mode": mode if mode in {"sim", "hardware"} else "sim",
         "sdk_installed": bool(sdk_spec),
-        "daemon_cli": daemon_path or "",
+        "daemon_cli_found": bool(daemon_path),
+        # An absolute path is useful to a LOCAL owner but must not leak from a
+        # shared/demo backend, so it is blanked when redact_paths is set.
+        "daemon_cli": "" if redact_paths else (daemon_path or ""),
         "adapter_loaded": False,
         "connected": False,
         "motion_tested": False,
@@ -2051,7 +2060,11 @@ def _reachy_health_check(mode: str, move: bool) -> dict:
                 body.neutral(duration=0.25)
                 result["motion_tested"] = True
     except Exception as exc:
-        result["error"] = f"{type(exc).__name__}: {exc}"
+        # Full detail to the server log only; the response carries a sanitized
+        # category (exception type, never the message/path) so a shared backend
+        # cannot leak filesystem paths to an authenticated demo visitor.
+        print(f"[reachy] health check error: {type(exc).__name__}: {exc}")
+        result["error"] = f"Reachy check failed ({type(exc).__name__})"
     result["ok"] = bool(result["adapter_loaded"] and result["connected"])
     if not result["error"] and not result["sdk_installed"]:
         result["error"] = "reachy_mini SDK is not installed"
@@ -2063,23 +2076,51 @@ def _reachy_health_check(mode: str, move: bool) -> dict:
 @core_app.get("/api/reachy/health")
 async def reachy_health(req: Request, mode: str = "sim", move: str = ""):
     _require_auth(req)
+    in_demo = demo_limits.demo_mode()
     should_move = move in {"1", "true", "yes"}
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_reachy_health_check, mode, should_move),
-            timeout=8,
-        )
-    except asyncio.TimeoutError:
-        return {
+    # MAJOR (Codex): motion actuates a body. A no-wallet public-demo visitor must
+    # never drive a body that might be attached to a shared backend, so motion is
+    # downgraded to a read-only health check in demo mode. In normal (non-demo)
+    # mode the backend is the local single owner, so motion is already owner-only.
+    # Read-only health stays available to everyone.
+    motion_denied = should_move and in_demo
+    if motion_denied:
+        should_move = False
+
+    def _payload(**over):
+        daemon = _find_daemon_cli()
+        base = {
             "ok": False,
             "mode": mode if mode in {"sim", "hardware"} else "sim",
             "sdk_installed": bool(importlib.util.find_spec("reachy_mini")),
-            "daemon_cli": _find_daemon_cli(),
+            "daemon_cli_found": bool(daemon),
+            "daemon_cli": "" if in_demo else daemon,
             "adapter_loaded": False,
             "connected": False,
             "motion_tested": False,
-            "error": "Reachy Mini health check timed out",
+            "error": "",
         }
+        base.update(over)
+        return base
+
+    # MINOR (Codex): only one health check runs at a time. The worker thread is
+    # shielded so the wait_for timeout doesn't orphan-and-replace it; concurrent
+    # callers get a fast "busy" reply instead of stacking more worker threads.
+    try:
+        await asyncio.wait_for(_reachy_health_sem.acquire(), timeout=0.05)
+    except asyncio.TimeoutError:
+        return _payload(error="A Reachy health check is already running")
+    task = asyncio.ensure_future(
+        asyncio.to_thread(_reachy_health_check, mode, should_move, in_demo)
+    )
+    task.add_done_callback(lambda _t: _reachy_health_sem.release())
+    try:
+        result = await asyncio.wait_for(asyncio.shield(task), timeout=8)
+    except asyncio.TimeoutError:
+        return _payload(error="Reachy Mini health check timed out")
+    if motion_denied:
+        result["error"] = result["error"] or "Motion test is disabled in the public demo"
+    return result
 
 
 @core_app.post("/api/reachy/speak")

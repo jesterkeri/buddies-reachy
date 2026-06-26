@@ -29,6 +29,7 @@ export interface ReachyHealth {
   mode: 'sim' | 'hardware';
   sdk_installed: boolean;
   daemon_cli: string;
+  daemon_cli_found: boolean;
   adapter_loaded: boolean;
   connected: boolean;
   motion_tested: boolean;

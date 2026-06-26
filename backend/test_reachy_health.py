@@ -24,6 +24,7 @@ _REQUIRED_KEYS = {
     "mode",
     "sdk_installed",
     "daemon_cli",
+    "daemon_cli_found",
     "adapter_loaded",
     "connected",
     "motion_tested",
@@ -57,6 +58,7 @@ def test_reachy_health_payload_invariants() -> None:
     assert set(body) == _REQUIRED_KEYS
     assert isinstance(body["sdk_installed"], bool)
     assert isinstance(body["connected"], bool)
+    assert isinstance(body["daemon_cli_found"], bool)
     assert body["mode"] == "sim"
     # ok is true only when the adapter loaded AND a body connected
     assert body["ok"] is (bool(body["adapter_loaded"]) and bool(body["connected"]))
@@ -74,6 +76,23 @@ def test_reachy_health_check_function_matches_environment() -> None:
     result = api._reachy_health_check("sim", move=False)
     assert result["sdk_installed"] is bool(importlib.util.find_spec("reachy_mini"))
     assert result["adapter_loaded"] is True  # the adapter file always imports
+
+
+def test_reachy_health_demo_denies_motion_and_redacts_path(monkeypatch) -> None:
+    # In the public demo, move=1 must never actuate a body that might be attached
+    # to a shared backend, and absolute daemon paths must not leak. These hold
+    # whether or not a sim/daemon is reachable in the test environment.
+    monkeypatch.setattr(api.demo_limits, "demo_mode", lambda: True)
+    client, token = _authed_client()
+    resp = client.get(
+        "/api/reachy/health?mode=sim&move=1",
+        cookies={auth.AUTH_COOKIE_NAME: token},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["motion_tested"] is False  # motion downgraded to read-only
+    assert body["daemon_cli"] == ""        # absolute path redacted on a shared backend
+    assert isinstance(body["daemon_cli_found"], bool)  # boolean still honest, no path
 
 
 def test_reachy_health_unknown_mode_falls_back_to_sim() -> None:
