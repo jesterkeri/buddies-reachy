@@ -2170,6 +2170,28 @@ def _load_reachy_adapter():
     return module
 
 
+_tts_mod = None
+
+
+def _load_tts_mod():
+    """Load (once, then cache) the shared local TTS engine from reachy/tts.py — the
+    same speak()/engine resolution the standalone voice process uses, so the "Say"
+    control panel gets piper's neural voice (or the pyttsx3 fallback) identically.
+    tts.py lazy-imports piper/pyttsx3, so this loads with neither installed."""
+    global _tts_mod
+    if _tts_mod is not None:
+        return _tts_mod
+    tts_path = Path(__file__).resolve().parents[1] / "reachy" / "tts.py"
+    spec = importlib.util.spec_from_file_location("buddies_tts", tts_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("reachy tts module could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    _tts_mod = module
+    return module
+
+
 def _get_reachy_body():
     """Return a connected, REUSED ReachyBody (opening/reconnecting as needed), or
     None if the daemon/body isn't reachable. Keeping one connection alive removes
@@ -2231,14 +2253,8 @@ def _reachy_pose_action(agent: str) -> dict:
 
 def _reachy_say_local(text: str) -> dict:
     try:
-        import pyttsx3
-        engine = pyttsx3.init()
-        engine.say(text)
-        engine.runAndWait()
-        try:
-            engine.stop()
-        except Exception:
-            pass
+        # auto = piper neural voice if a model is installed, else pyttsx3/SAPI5.
+        _load_tts_mod().speak(text, engine="auto")
         return {"ok": True}
     except Exception as exc:
         print(f"[reachy] say error: {type(exc).__name__}: {exc}")

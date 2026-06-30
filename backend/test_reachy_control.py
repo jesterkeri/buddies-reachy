@@ -64,6 +64,35 @@ def test_say_requires_text() -> None:
     assert _post("/api/reachy/say", {"text": "  "}).status_code == 400
 
 
+def test_say_routes_through_shared_tts_engine(monkeypatch) -> None:
+    # The "Say" button must go through the shared reachy/tts.py speak() (same
+    # piper/pyttsx3 engine as the standalone voice process), not a private pyttsx3
+    # call. Fake the loaded tts module so no audio device is touched.
+    class _FakeTTS:
+        def __init__(self):
+            self.calls = []
+
+        def speak(self, text, engine="auto", save_path=None):
+            self.calls.append((text, engine))
+
+    fake = _FakeTTS()
+    monkeypatch.setattr(api, "_load_tts_mod", lambda: fake)
+    result = api._reachy_say_local("ship it Buddy")
+    assert result == {"ok": True}
+    assert fake.calls == [("ship it Buddy", "auto")]
+
+
+def test_say_reports_failure_cleanly(monkeypatch) -> None:
+    # A synthesis error becomes a sanitized {ok:False} dict, never an exception.
+    class _BoomTTS:
+        def speak(self, *a, **k):
+            raise RuntimeError("audio device gone")
+
+    monkeypatch.setattr(api, "_load_tts_mod", lambda: _BoomTTS())
+    result = api._reachy_say_local("hello")
+    assert result["ok"] is False and "RuntimeError" in result["error"]
+
+
 def test_control_denied_in_demo(monkeypatch) -> None:
     # _deny_in_demo() fires before validation/drive, so a demo visitor is locked
     # out of every robot-control route (motion is never reachable in the demo)

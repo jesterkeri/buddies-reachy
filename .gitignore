@@ -25,6 +25,9 @@ scripts/railway-set-secrets.sh
 # tts artifacts
 *.wav
 
+# piper neural-voice models (~60MB each, downloaded locally)
+reachy/voices/
+
 # os
 .DS_Store
 Thumbs.db
